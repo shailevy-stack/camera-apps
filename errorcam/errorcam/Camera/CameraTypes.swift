@@ -15,6 +15,15 @@ enum Control: String, CaseIterable, Identifiable {
     }
 }
 
+/// How a shutter longer than one frame allows is built.
+enum LongMode: String, CaseIterable, Identifiable {
+    /// Short sensor-RAW frames over the shutter time; each pixel from one random frame. Starved, gritty.
+    case confetti = "CONFETTI"
+    /// Consecutive video frames, averaged (like OM System's Live ND). Continuous blur, cleaner.
+    case liveND = "LIVE ND"
+    var id: String { rawValue }
+}
+
 /// Colour or black & white, each with one of Shai's LUTs.
 enum FilmMode: String, CaseIterable, Identifiable {
     case colour = "COL"

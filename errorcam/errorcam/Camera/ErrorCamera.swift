@@ -23,6 +23,13 @@ final class ErrorCamera: NSObject, ObservableObject {
     @Published var ev: Double = UserDefaults.standard.object(forKey: "ev") as? Double ?? 0 {
         didSet { UserDefaults.standard.set(ev, forKey: "ev"); pushControls() }
     }
+    @Published var longMode: LongMode = LongMode(rawValue: UserDefaults.standard.string(forKey: "longMode") ?? "") ?? .confetti {
+        didSet { UserDefaults.standard.set(longMode.rawValue, forKey: "longMode"); pushControls() }
+    }
+    /// RAW on: keep a master for the editor (single frames also save their DNG to Photos).
+    @Published var saveRaw: Bool = UserDefaults.standard.bool(forKey: "saveRaw") {
+        didSet { UserDefaults.standard.set(saveRaw, forKey: "saveRaw") }
+    }
     @Published var mode: FilmMode = FilmMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .colour {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: "mode"); updateLook() }
     }
@@ -43,6 +50,8 @@ final class ErrorCamera: NSObject, ObservableObject {
     @Published private(set) var exposing = false
     @Published private(set) var processingCount = 0
     @Published private(set) var lastThumbnail: UIImage?
+    /// The developed photo, shown over the viewfinder for a moment after each shot.
+    @Published var reviewImage: UIImage?
     @Published private(set) var shutterBlink = false
     @Published var errorMessage: String?
     @Published private(set) var histogram: [Float] = []
@@ -55,7 +64,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     // MARK: - Session internals (sessionQueue)
 
-    private struct Controls { var depth: Double; var shutter: Double?; var ev: Double }
+    private struct Controls { var depth: Double; var shutter: Double?; var ev: Double; var longMode: LongMode = .confetti }
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "error.session")
@@ -88,7 +97,15 @@ final class ErrorCamera: NSObject, ObservableObject {
     private var portraitAngle: [String: CGFloat] = [:]
     private var deviceIsPortrait = true
 
+    /// LIVE ND frame slot.
+    private let liveNDFrame: Double = 1.0 / 30
+
     // videoQueue only
+    /// LIVE ND in progress: frames at or after `from` go into the stack.
+    private var collector: (stack: FrameStack, from: CMTime, needed: Int)?
+    private var liveNDSeen = 0
+    /// Average linear brightness of the viewfinder (correctly exposed, EXP.COMP included) — LIVE ND's target.
+    private var viewfinderMean: Double = 0
     private var livePush: Double = 0
     private var previewCrop: CGFloat = 1
     private var lookApplier: LUTApplier?
@@ -102,7 +119,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        controls = Controls(depth: depth, shutter: shutter, ev: ev)
+        controls = Controls(depth: depth, shutter: shutter, ev: ev, longMode: longMode)
         updateLook()
         NotificationCenter.default.addObserver(self, selector: #selector(subjectAreaChanged),
                                                name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
@@ -299,83 +316,70 @@ final class ErrorCamera: NSObject, ObservableObject {
         }
         currentZoom = zoom
         videoQueue.async { self.previewCrop = zoom }
+        // AUTO's handheld shutter follows the focal length (crop included).
+        let focal = d.position == .front ? 24.0 : (lensTable.values.first { $0.deviceID == d.uniqueID && $0.zoom == zoom }
+            .map { Double($0.focal) } ?? 24)
+        sensor.handheld = min(1.0 / 30, 1 / (2 * focal))
+        applyPlans()
     }
 
     // MARK: - Metering (sessionQueue)
 
-    /// Hand the sensor back to the camera's auto exposure for a moment to read the scene.
+    /// The viewfinder is neutral: the camera's own auto exposure runs it, unaffected by DEPTH, SHUTTER
+    /// and EV. errorcam reads the scene from that meter and takes the sensor over only to capture.
     private func remeter() {
         guard !capturing, let d = device, (try? d.lockForConfiguration()) != nil else { return }
         defer { d.unlockForConfiguration() }
-        logK = nil
-        appliedPreview = nil
         meterStart = Date()
-        d.setExposureTargetBias(0, completionHandler: nil)
+        applyBias(d)
         if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
-        let ev = controls.ev
-        videoQueue.async { self.livePush = ev }        // auto exposure is correct on its own; only EV comp remains
-        DispatchQueue.main.async { self.sceneK = nil }
     }
 
     private func meterStep() {
         guard let d = device, !capturing else { return }
+        if d.exposureMode != .continuousAutoExposure { remeter(); return }
         let iso = Double(d.iso), dur = d.exposureDuration.seconds
         let off = Double(d.exposureTargetOffset)
-        guard iso > 0, dur > 0, dur.isFinite, off.isFinite else { return }
-        let reading = log2(iso * dur) - off           // what a correct exposure would take, right now
+        guard iso > 0, dur > 0, dur.isFinite, off.isFinite, abs(off) < 4 else { return }
+        // What a correct exposure takes right now. The viewfinder runs at EXP.COMP's bias: take it out,
+        // since the plan adds EV itself.
+        let reading = log2(iso * dur) - off - Double(d.exposureTargetBias)
 
         if logK == nil {
-            // Bootstrap on auto: wait until the camera's own exposure has settled.
             let waited = Date().timeIntervalSince(meterStart)
-            guard (!d.isAdjustingExposure && waited > 0.4 && abs(off) < 0.5) || waited > 1.5 else { return }
+            guard (!d.isAdjustingExposure && waited > 0.3) || waited > 1.2 else { return }
             logK = reading
-            anchorK = reading
-        } else if let a = appliedPreview, Date().timeIntervalSince(a.at) > 0.3,
-                  abs(log2(iso * dur) - log2(a.iso * a.duration)) < 0.15,   // the sensor is at what we set
-                  abs(off) < 3.5 {                                          // and the meter isn't pinned
+        } else {
             let delta = reading - logK!
-            if abs(delta) > 0.08 { logK! += delta * 0.3 }
-            // Never drift far from what auto exposure measured: if the scene really changed that much,
-            // measure it again on auto.
-            if let anchor = anchorK, abs(logK! - anchor) > 2.5 {
-                remeter()
-                return
-            }
+            if abs(delta) > 0.05 { logK! += delta * (abs(delta) > 1 ? 0.6 : 0.3) }
         }
         applyPlans()
     }
 
-    /// Recompute both plans from the scene and the controls; move the sensor if the viewfinder plan changed.
+    /// Recompute what the next press will do. The viewfinder isn't touched.
     private func applyPlans() {
-        guard let d = device, let lk = logK else {
-            DispatchQueue.main.async { self.plan = nil; self.previewPlan = nil }
+        guard let lk = logK else {
+            DispatchQueue.main.async { self.plan = nil }
             return
         }
         let c = controls
         let k = pow(2, lk + c.ev)
-        let capture = ExposurePlanner.plan(k: k, depth: c.depth, shutter: c.shutter, limits: sensor)
-        let preview = ExposurePlanner.preview(k: k, depth: c.depth, capture: capture, limits: sensor)
-
-        let needsMove: Bool = {
-            guard let a = appliedPreview else { return true }
-            return abs(log2(preview.iso / a.iso)) > 0.12 || abs(log2(preview.duration / a.duration)) > 0.12
-        }()
-        if needsMove || d.exposureMode != .custom, (try? d.lockForConfiguration()) != nil {
-            setCustom(d, iso: preview.iso, duration: preview.duration, completion: nil)
-            d.unlockForConfiguration()
-            appliedPreview = (preview.iso, preview.duration, Date())
+        var capture = ExposurePlanner.plan(k: k, depth: c.depth, shutter: c.shutter, limits: sensor)
+        if capture.stacked, c.longMode == .liveND, let t = c.shutter {
+            capture = ExposurePlanner.liveND(k: k, depth: c.depth, shutter: t, limits: sensor, frameDuration: liveNDFrame)
         }
-
-        // The viewfinder's push follows what the sensor is really doing this instant.
-        let live = log2(k) - log2(Double(d.iso) * d.exposureDuration.seconds)
-        let off = Double(d.exposureTargetOffset)
-        videoQueue.async { self.livePush = live.isFinite ? live : 0 }
+        let off = Double(device?.exposureTargetOffset ?? 0)
         DispatchQueue.main.async {
             if self.plan != capture { self.plan = capture }
-            if self.previewPlan != preview { self.previewPlan = preview }
             self.sceneK = pow(2, lk)
             if off.isFinite, abs(self.meterOffset - off) > 0.05 { self.meterOffset = off }
         }
+    }
+
+    /// EXP.COMP shows in the viewfinder: it biases the camera's auto exposure. Caller holds the lock.
+    private func applyBias(_ d: AVCaptureDevice) {
+        let b = Float(controls.ev).clamped(to: d.minExposureTargetBias...d.maxExposureTargetBias)
+        if d.exposureTargetBias != b { d.setExposureTargetBias(b, completionHandler: nil) }
     }
 
     /// Caller holds the configuration lock.
@@ -389,10 +393,16 @@ final class ErrorCamera: NSObject, ObservableObject {
     }
 
     private func pushControls() {
-        let c = Controls(depth: depth, shutter: shutter, ev: ev)
+        let c = Controls(depth: depth, shutter: shutter, ev: ev, longMode: longMode)
         sessionQueue.async { [self] in
             controls = c
-            if !capturing { applyPlans() }
+            if !capturing {
+                if let d = device, (try? d.lockForConfiguration()) != nil {
+                    applyBias(d)
+                    d.unlockForConfiguration()
+                }
+                applyPlans()
+            }
         }
     }
 
@@ -555,6 +565,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         let k = sceneK * pow(2, ev)
         let stack = FrameStack(plan: plan, k: k, mode: mode, depth: depth, ev: ev)
         stack.mirror = isFront
+        stack.keepMaster = saveRaw
         if let id = currentLensID, !isFront, let lens = lenses.first(where: { $0.id == id }) {
             stack.crop = lens.zoom
             stack.focal = lens.focal
@@ -567,8 +578,8 @@ final class ErrorCamera: NSObject, ObservableObject {
         sessionQueue.async { [self] in
             guard configured, let d = device else { endCapture(); fail(CamError.noCamera); return }
             capturing = true
-            stack.log.add(String(format: "press  logK %@  device ISO %.0f  t %.6fs  offset %+.2f  livePush %+.2f  limits ISO %.0f-%.0f  t %.6f-%.3f",
-                                 logK.map { String(format: "%.3f", $0) } ?? "nil", Double(d.iso), d.exposureDuration.seconds,
+            stack.log.add(String(format: "press  logK %@  bias %+.2f  device ISO %.0f  t %.6fs  offset %+.2f  livePush %+.2f  limits ISO %.0f-%.0f  t %.6f-%.3f",
+                                 logK.map { String(format: "%.3f", $0) } ?? "nil", Double(d.exposureTargetBias), Double(d.iso), d.exposureDuration.seconds,
                                  Double(d.exposureTargetOffset), videoQueue.sync { livePush },
                                  sensor.minISO, sensor.maxISO, sensor.minDuration, sensor.maxDuration))
             if let c = photoOutput.connection(with: .video),
@@ -577,6 +588,25 @@ final class ErrorCamera: NSObject, ObservableObject {
                 c.videoRotationAngle = angle
             }
             guard (try? d.lockForConfiguration()) != nil else { endCapture(); fail(CamError.noCamera); return }
+            if plan.video {
+                // LIVE ND: lock the frame rate to the slot, set the exposure, and collect frames from the
+                // first one that carries it.
+                let slot = CMTime(seconds: liveNDFrame, preferredTimescale: 600)
+                let fits = d.activeFormat.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameDuration <= slot && $0.maxFrameDuration >= slot
+                }
+                if fits {
+                    d.activeVideoMinFrameDuration = slot
+                    d.activeVideoMaxFrameDuration = slot
+                }
+                stack.refMean = videoQueue.sync { viewfinderMean }
+                stack.log.add("live nd  slot \(fits ? "locked" : "NOT supported") 1/\(Int(1 / liveNDFrame))s")
+                setCustom(d, iso: plan.iso, duration: plan.duration) { [weak self] sync in
+                    self?.videoQueue.async { self?.collector = (stack, sync, plan.frames) }
+                }
+                d.unlockForConfiguration()
+                return
+            }
             setCustom(d, iso: plan.iso, duration: plan.duration) { [weak self] _ in
                 // The sensor now runs at the capture exposure.
                 self?.sessionQueue.async { self?.fire(index: 0, stack: stack, start: Date()) }
@@ -645,9 +675,11 @@ final class ErrorCamera: NSObject, ObservableObject {
     /// sessionQueue: the sensor goes back to the viewfinder.
     private func endCapture() {
         capturing = false
-        appliedPreview = nil
         if let d = device, (try? d.lockForConfiguration()) != nil {
             d.activeVideoMaxFrameDuration = .invalid      // undo any slowdown a long exposure caused
+            d.activeVideoMinFrameDuration = .invalid      // and LIVE ND's locked frame rate
+            if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+            applyBias(d)
             d.unlockForConfiguration()
         }
         applyPlans()
@@ -662,12 +694,20 @@ final class ErrorCamera: NSObject, ObservableObject {
         let result = stack.finish()
         DispatchQueue.main.async {
             if let t = result.thumbnail { self.lastThumbnail = t }
+            if let r = result.review { self.reviewImage = r }
             self.status = "SAVE"
         }
         guard let heic = result.heic else { fail(CamError.developFailed); return }
         Task {
             do {
-                try await PhotoSaver.save(dng: result.firstDNG, graded: heic)
+                let id = try await PhotoSaver.save(dng: result.firstDNG, graded: heic)
+                if let id {
+                    let info = MasterInfo(kind: stack.plan.video ? "video" : (stack.plan.frames > 1 ? "stack" : "dng"),
+                                          push: stack.usedPush, mode: stack.mode.rawValue,
+                                          crop: Double(stack.crop), mirror: stack.mirror)
+                    if let dng = result.firstDNG { MasterStore.save(assetID: id, data: dng, info: info) }
+                    else if let m = result.master { MasterStore.save(assetID: id, data: m, info: info) }
+                }
                 await MainActor.run {
                     self.processingCount = max(0, self.processingCount - 1)
                     if !self.exposing { self.status = nil }
@@ -733,6 +773,9 @@ final class FrameDelegate: NSObject, AVCapturePhotoCaptureDelegate {
 extension ErrorCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if let c = collector, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), c.from) >= 0 {
+            collectLiveND(CIImage(cvPixelBuffer: buffer), c)
+        }
         var image = CIImage(cvPixelBuffer: buffer)
         if previewCrop > 1 {
             let e = image.extent
@@ -752,11 +795,25 @@ extension ErrorCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
             f.ev = Float(livePush)
             if let out = f.outputImage { image = out }
         }
+        if collector == nil, frameCount % 8 == 0 { viewfinderMean = ErrorDeveloper.meanLuma(image) }
         if let look = lookApplier { image = look.apply(image) }
         renderer.push(image)
 
         frameCount += 1
         if frameCount % 8 == 0 { updateHistogram(image) }
+    }
+
+    /// videoQueue: one LIVE ND frame. Rendered into the stack right away (the buffer is reused).
+    private func collectLiveND(_ frame: CIImage, _ c: (stack: FrameStack, from: CMTime, needed: Int)) {
+        liveNDSeen += 1
+        if !c.stack.addVideo(frame) { c.stack.log.add("video frame \(liveNDSeen) skipped") }
+        let n = liveNDSeen
+        DispatchQueue.main.async { self.status = String(format: "EXPOSE %02d/%02d", n, c.needed) }
+        guard n >= c.needed else { return }
+        collector = nil
+        liveNDSeen = 0
+        sessionQueue.async { self.endCapture() }
+        developQueue.async { self.finish(c.stack) }
     }
 
     private func updateHistogram(_ image: CIImage) {

@@ -117,6 +117,7 @@ struct AssetThumbnail: View {
                 load()
                 if showBadges { hasRaw = gallery.hasRaw(asset) }
             }
+            .onChange(of: gallery.revision) { load() }
             .onDisappear {
                 if let requestID { gallery.cancel(requestID) }
             }
@@ -136,6 +137,10 @@ struct AssetPager: View {
     var onShowAll: (() -> Void)? = nil
     @State private var hasRaw = false
     @State private var exif = PhotoInfo()
+    /// What's kept for the editor: "dng", "stack", "video", or nil.
+    @State private var masterKind: String?
+    private var hasMaster: Bool { masterKind != nil }
+    @State private var showProcess = false
 
     private var current: PHAsset? {
         gallery.assets.indices.contains(index) ? gallery.assets[index] : nil
@@ -155,7 +160,7 @@ struct AssetPager: View {
                     Text(current?.creationDate.map { Self.dateText($0) } ?? "")
                         .font(Mono.font(12, bold: true))
                         .foregroundStyle(Theme.text)
-                    CapsLabel(text: hasRaw ? "RAW · HEIC" : "HEIC")
+                    CapsLabel(text: formatLabel)
                 }
                 Spacer()
                 HStack(spacing: 0) {
@@ -217,13 +222,21 @@ struct AssetPager: View {
                 }
                 .accessibilityLabel(current?.isFavorite == true ? "Remove from favorites" : "Add to favorites")
                 Spacer()
-                Color.clear.frame(width: 44, height: 44)
+                Button { if current != nil { showProcess = true } } label: {
+                    Text("[PROCESS]").font(Mono.font(11, bold: true))
+                        .foregroundStyle(hasMaster ? Theme.accent : Theme.text)
+                        .frame(height: 44)
+                }
+                .accessibilityLabel("Process this photo")
             }
-            .padding(.horizontal, 40)
+            .padding(.horizontal, 30)
             .padding(.vertical, 12)
         }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .fullScreenCover(isPresented: $showProcess) {
+            if let a = current { ProcessView(asset: a) }
+        }
         .onAppear(perform: refresh)
         .onChange(of: index) { refresh() }
         .onChange(of: gallery.assets.count) {
@@ -244,8 +257,19 @@ struct AssetPager: View {
     private func refresh() {
         guard let asset = current else { return }
         hasRaw = gallery.hasRaw(asset)
+        masterKind = MasterStore.load(assetID: asset.localIdentifier)?.info.kind
         exif = PhotoInfo()
         gallery.loadInfo(for: asset) { exif = $0 }
+    }
+
+    /// The files behind this photo: the JPG, plus the RAW or stack errorcam kept.
+    private var formatLabel: String {
+        switch masterKind {
+        case "dng": return "RAW + JPG"
+        case "stack": return "RAW STACK + JPG"
+        case "video": return "LIVE ND STACK + JPG"
+        default: return hasRaw ? "RAW + JPG" : "JPG"
+        }
     }
 
     private static func dateText(_ d: Date) -> String {
@@ -312,6 +336,7 @@ private struct ZoomableAssetView: View {
                 }
             }
             .onAppear { load(geo.size) }
+            .onChange(of: gallery.revision) { load(geo.size) }
         }
     }
 

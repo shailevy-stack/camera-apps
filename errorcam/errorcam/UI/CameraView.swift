@@ -36,6 +36,23 @@ struct CameraView: View {
                             }
                     }
                     if camera.shutterBlink { Color.black }
+                    if let review = camera.reviewImage {
+                        ZStack(alignment: .topLeading) {
+                            Color.black
+                            Image(uiImage: review).resizable().scaledToFit()
+                            Text("RESULT")
+                                .font(Mono.font(10, bold: true))
+                                .foregroundStyle(Theme.bg)
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(Theme.text)
+                                .padding(10)
+                        }
+                        .onTapGesture { camera.reviewImage = nil }
+                        .task(id: review) {
+                            try? await Task.sleep(for: .seconds(2.5))
+                            if camera.reviewImage === review { camera.reviewImage = nil }
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
@@ -128,6 +145,15 @@ private struct Header: View {
             Text(camera.sceneK == nil ? "METERING…" : sceneText)
                 .font(Mono.font(10))
                 .foregroundStyle(camera.sceneK == nil ? Theme.accent : Theme.muted)
+            Button { camera.saveRaw.toggle() } label: {
+                Text(camera.saveRaw ? "[RAW+JPG]" : "[JPG]")
+                    .font(Mono.font(11, bold: true))
+                    .foregroundStyle(camera.saveRaw ? Theme.text : Theme.muted)
+                    .frame(minHeight: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(camera.saveRaw ? "Saving RAW and JPG" : "Saving JPG only")
             Button { camera.toggleFront() } label: {
                 Text(camera.isFront ? "[FRONT]" : "[BACK]")
                     .font(Mono.font(11, bold: true))
@@ -147,7 +173,7 @@ private struct Header: View {
     private var sceneText: String {
         guard let k = camera.sceneK else { return "" }
         let ev100 = log2(100 * 1.78 * 1.78 / k)
-        return String(format: "SCENE EV%+.1f  MTR%+.1f", ev100, camera.meterOffset)
+        return String(format: "EV%+.1f", ev100)
     }
 
     static var version: String {
@@ -181,6 +207,21 @@ private struct Telemetry: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .topTrailing) {
+            // How a long shutter is built — tap to switch. Only matters once the shutter is set.
+            if camera.shutter != nil {
+                Button {
+                    camera.longMode = camera.longMode == .confetti ? .liveND : .confetti
+                } label: {
+                    Text("[\(camera.longMode.rawValue)]")
+                        .font(Mono.font(11, bold: true))
+                        .foregroundStyle(camera.plan?.stacked == true ? Theme.accent : Theme.secondary)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
     }
@@ -224,17 +265,6 @@ private struct ViewfinderOverlay: View {
                         .frame(width: 96, height: 34)
                 }
                 Spacer()
-                HStack {
-                    if let pv = camera.previewPlan, pv != camera.plan {
-                        Text("PV ISO \(ErrorCamera.isoText(pv.iso)) \(ErrorCamera.shutterText(pv.duration)) \(String(format: "%+.1f", pv.push))")
-                            .font(Mono.font(9))
-                            .foregroundStyle(Theme.text.opacity(0.8))
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(Color.black.opacity(0.55))
-                    }
-                    Spacer()
-                }
-                .padding(.bottom, camera.isFront ? 0 : 46)
             }
             .padding(10)
 
@@ -248,11 +278,7 @@ private struct ViewfinderOverlay: View {
         }
     }
 
-    /// The viewfinder is an approximation whenever it can't run the real exposure live.
-    private var liveText: String {
-        guard let p = camera.plan, let pv = camera.previewPlan else { return "LIVE" }
-        return p == pv ? "LIVE" : "LIVE ≈"
-    }
+    private var liveText: String { "VIEWFINDER" }
 }
 
 private struct Histogram: View {

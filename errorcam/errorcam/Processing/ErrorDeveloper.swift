@@ -27,11 +27,11 @@ enum ErrorDeveloper {
     static let context = CIContext(options: [.cacheIntermediates: false])
     static let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
 
-    /// One RAW frame, developed and pushed by `push` stops.
+    /// One RAW frame, developed and pushed by `push` stops — linear light, no tone curve yet.
     ///
-    /// The RAW is developed linear (boost 0: no tone curve, so nothing is crushed into black yet),
-    /// the push is an exact gain on that linear light, and only then a display tone curve goes on.
-    /// Pushing after Apple's tone curve would only lift the bright spots and leave the rest black.
+    /// The RAW is developed linear (boost 0: nothing crushed into black), the push is an exact gain
+    /// on that light. The tone curve and the look go on once, at the very end (`look(_:)`), so stacks
+    /// and the editor work on the same linear data.
     static func develop(dng: Data, push: Double, log: Debug.Log? = nil) -> CIImage? {
         guard let raw = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image") else { return nil }
         if raw.isLuminanceNoiseReductionSupported { raw.luminanceNoiseReductionAmount = 0 }
@@ -40,17 +40,34 @@ enum ErrorDeveloper {
         raw.boostAmount = 0                                                            // linear response
         guard let linear = raw.outputImage else { return nil }                        // already upright
         let e = linear.extent
-
         let gain = CIFilter.exposureAdjust()
         gain.inputImage = linear
-        gain.ev = Float(push)
+        gain.ev = Float(push + calibrationEV)
         let pushed = (gain.outputImage ?? linear).cropped(to: e)
-        guard let tone = toneCurve, let toned = tone.apply(extent: e, arguments: [pushed]) else { return pushed }
-
-        log?.add(String(format: "develop push %+.2f  linear mean %.5f  pushed mean %.5f  toned mean %.5f  extent %.0fx%.0f",
-                        push, meanLuma(linear), meanLuma(pushed), meanLuma(toned), e.width, e.height))
-        return toned
+        log?.add(String(format: "develop push %+.2f  linear mean %.5f  pushed mean %.5f  extent %.0fx%.0f",
+                        push, meanLuma(linear), meanLuma(pushed), e.width, e.height))
+        return pushed
     }
+
+    /// errorcam's display tone curve (for sensor data; video frames already carry the iPhone's).
+    static func tone(_ image: CIImage) -> CIImage {
+        guard let k = toneCurve, let out = k.apply(extent: image.extent, arguments: [image]) else { return image }
+        return out
+    }
+
+    /// Tone curve (unless the source is already toned) and the look.
+    static func look(_ image: CIImage, mode: FilmMode?, toned: Bool, strength: Double = 1) -> CIImage {
+        var out = toned ? image : tone(image)
+        if let mode, strength > 0.001, let g = Looks.grade(mode) {
+            out = LUTApplier(grade: Grade(lutID: g.lutID, lut: g.lut, space: g.space, intensity: Float(strength))).apply(out)
+        }
+        return out
+    }
+
+    /// Trim between the viewfinder's brightness and the develop. With the camera's own meter running the
+    /// viewfinder, a correctly exposed linear develop already lands where the viewfinder is: 0.
+    /// (An earlier +1.25 came from frames measured with the old, drifting meter.)
+    static let calibrationEV: Double = 0
 
     /// Display tone curve on linear light: sRGB encoding plus a gentle S, clipped at white.
     private static let toneCurve = CIColorKernel(source: """
@@ -93,10 +110,10 @@ enum ErrorDeveloper {
         return abs(p - fallback) < 1 ? p : fallback
     }
 
-    static func makeThumbnail(_ image: CIImage) -> UIImage? {
+    static func makeThumbnail(_ image: CIImage, size: CGFloat = 240) -> UIImage? {
         let e = image.extent
         guard e.width > 0, e.height > 0 else { return nil }
-        let s = 240 / max(e.width, e.height)
+        let s = size / max(e.width, e.height)
         let small = image.transformed(by: CGAffineTransform(scaleX: s, y: s))
         guard let cg = context.createCGImage(small, from: small.extent) else { return nil }
         return UIImage(cgImage: cg)
@@ -110,7 +127,10 @@ final class FrameStack {
     struct Result {
         let heic: Data?
         let firstDNG: Data?
+        /// Linear stack before tone curve and look (EXR), when RAW is on.
+        var master: Data? = nil
         let thumbnail: UIImage?
+        let review: UIImage?
     }
 
     let plan: ExposurePlan
@@ -129,6 +149,54 @@ final class FrameStack {
     var mirror = false
     var focal: Int?
     let log = Debug.Log()
+
+    /// LIVE ND: running average of linear frames (LUT applied once at the end).
+    private static let mean = CIColorKernel(source: """
+        kernel vec4 errMean(__sample acc, __sample cur, float k) { return mix(acc, cur, 1.0 / k); }
+        """)
+    /// LIVE ND: the viewfinder's brightness just before the shot; the average is matched to it.
+    var refMean: Double = 0
+    /// The push the first frame really got (masters record it).
+    private(set) var usedPush: Double = 0
+
+    /// Video queue only (LIVE ND): one video frame, already processed by the iPhone, pushed in linear light.
+    @discardableResult
+    func addVideo(_ frame: CIImage) -> Bool {
+        var image = frame
+        if abs(plan.push) > 0.01 {
+            let g = CIFilter.exposureAdjust()
+            g.inputImage = image
+            g.ev = Float(plan.push)
+            image = g.outputImage ?? image
+        }
+        if crop > 1.001 {
+            let full = image.extent
+            let w = (full.width / crop).rounded(), h = (full.height / crop).rounded()
+            image = image.cropped(to: CGRect(x: (full.midX - w / 2).rounded(), y: (full.midY - h / 2).rounded(), width: w, height: h))
+        }
+        let e = image.extent
+        image = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        let w = Int(e.width), h = Int(e.height)
+        if acc == nil {
+            log.add(String(format: "video frames %dx%d  push %+.2f", w, h, plan.push))
+            guard let a = Self.makeBuffer(w, h) else { return false }
+            render(image, into: a)
+            acc = a
+            added = 1
+            return true
+        }
+        guard let a = acc, CVPixelBufferGetWidth(a) == w, CVPixelBufferGetHeight(a) == h,
+              let kernel = Self.mean else { return false }
+        if spare == nil { spare = Self.makeBuffer(w, h) }
+        guard let out = spare else { return false }
+        added += 1
+        let accImage = CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear])
+        guard let mixed = kernel.apply(extent: accImage.extent, arguments: [accImage, image, Float(added)]) else { return false }
+        render(mixed, into: out)
+        spare = a
+        acc = out
+        return true
+    }
 
     private static let scatter = CIColorKernel(source: """
         float errHash(vec2 p) {
@@ -159,9 +227,7 @@ final class FrameStack {
         let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         log.add("frame \(added + 1)/\(plan.frames)  exif ISO \(exif?[kCGImagePropertyExifISOSpeedRatings as String] ?? "?")  exif t \(exif?[kCGImagePropertyExifExposureTime as String] ?? "?")  push used \(String(format: "%+.2f", push))")
         guard var image = ErrorDeveloper.develop(dng: dng, push: push, log: log) else { log.add("develop FAILED"); return false }
-        let grade = Looks.grade(mode)
-        if let g = grade { image = LUTApplier(grade: g).apply(image) }
-        log.add("look \(mode.rawValue) lut \(grade?.lutID ?? "MISSING")  after look mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
+        if added == 0 { usedPush = push }
         if crop > 1.001 {
             let full = image.extent
             let w = (full.width / crop).rounded(), h = (full.height / crop).rounded()
@@ -201,9 +267,31 @@ final class FrameStack {
 
     /// Develop queue only: the finished HEIC.
     func finish() -> Result {
-        guard let a = acc else { return Result(heic: nil, firstDNG: firstDNG, thumbnail: nil) }
+        guard let a = acc else { return Result(heic: nil, firstDNG: nil, thumbnail: nil, review: nil) }
         var image = CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear])
+        // LIVE ND: the iPhone's video processing lifts dark tones, so a sensor-math push overshoots.
+        // Match the average to what the correctly exposed viewfinder showed instead.
+        if plan.video, refMean > 0.0005 {
+            let m = ErrorDeveloper.meanLuma(image)
+            if m > 0.0005 {
+                let trim = log2(refMean / m).clamped(to: -4...4)
+                let f = CIFilter.exposureAdjust()
+                f.inputImage = image
+                f.ev = Float(trim)
+                image = f.outputImage ?? image
+                log.add(String(format: "live nd match  viewfinder mean %.4f  stack mean %.4f  trim %+.2f", refMean, m, trim))
+            }
+        }
+        // Before the look: this is what the editor starts from (the master).
+        var master: Data?
+        if keepMaster && plan.frames > 1 {
+            master = try? ErrorDeveloper.context.openEXRRepresentation(of: image, options: [:])
+            log.add(String(format: "master EXR %.1f MB", Double(master?.count ?? 0) / 1_000_000))
+        }
+        image = ErrorDeveloper.look(image, mode: mode, toned: plan.video)
+        log.add("look \(mode.rawValue)  final mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
         let thumb = ErrorDeveloper.makeThumbnail(image)
+        let review = ErrorDeveloper.makeThumbnail(image, size: 1400)
         log.add("final \(added) frames  mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
         log.save(image: image)
 
@@ -217,7 +305,8 @@ final class FrameStack {
             tiff[kCGImagePropertyTIFFImageDescription as String] = note
             props[kCGImagePropertyTIFFDictionary as String] = tiff
         }
-        if var exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+        do {
+            var exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
             exif[kCGImagePropertyExifUserComment as String] = note
             if crop > 1.001, let focal {
                 exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] = focal
@@ -229,15 +318,23 @@ final class FrameStack {
         props.removeValue(forKey: kCGImagePropertyMakerAppleDictionary as String)
         image = image.settingProperties(props)
 
-        let heic = ErrorDeveloper.context.heifRepresentation(
-            of: image, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92])
-        return Result(heic: heic, firstDNG: firstDNG, thumbnail: thumb)
+        // JPEG for compatibility. Quality 0.85: grain barely compresses, so higher costs a lot of space.
+        let jpeg = ErrorDeveloper.context.jpegRepresentation(
+            of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: Self.jpegQuality])
+        log.add(String(format: "saved JPEG %.1f MB (quality %.2f)", Double(jpeg?.count ?? 0) / 1_000_000, Self.jpegQuality))
+        return Result(heic: jpeg, firstDNG: keepMaster && plan.frames == 1 ? firstDNG : nil,
+                      master: master, thumbnail: thumb, review: review)
     }
 
+    /// RAW on: single frames save their DNG (to Photos and as the editor's master), stacks a linear EXR master.
+    var keepMaster = false
+    static let jpegQuality: Double = 0.85
+
     var note: String {
-        String(format: "errorcam depth %.1f ev %+.1f push %+.2f eff ISO %.0f frames %d/%d span %.3fs look %@",
-               depth, ev, plan.push, plan.effectiveISO, added, plan.frames, plan.span, mode.stock)
+        String(format: "errorcam depth %.1f ev %+.1f push %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
+               depth, ev, plan.push, plan.effectiveISO, added, plan.frames, plan.span,
+               plan.video ? "live-nd" : (plan.frames > 1 ? "confetti" : "single"), mode.stock)
     }
 
     static var version: String {

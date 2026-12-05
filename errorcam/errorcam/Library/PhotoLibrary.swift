@@ -3,7 +3,7 @@ import UIKit
 import ImageIO
 
 /// Writes shots into Photos (in an "errorcam" album).
-/// The HEIC and the DNG are saved as one asset — the same pairing Photos uses for RAW+JPEG.
+/// The developed JPEG (plus, if kept, the DNG as one asset — the same pairing Photos uses for RAW+JPEG).
 /// For a stack, the DNG is its first frame.
 enum PhotoSaver {
     static let albumTitle = "errorcam"
@@ -70,6 +70,8 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     @Published var favoritesOnly = false { didSet { reload() } }
     @Published private(set) var assets: [PHAsset] = []
     @Published private(set) var authorized = false
+    /// Bumps whenever Photos changes (e.g. a processed edit was written): pictures reload.
+    @Published private(set) var revision = 0
 
     private let imageManager = PHCachingImageManager()
 
@@ -105,7 +107,10 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
-        Task { @MainActor in self.reload() }
+        Task { @MainActor in
+            self.reload()
+            self.revision += 1
+        }
     }
 
     func toggleFavorite(_ asset: PHAsset) {

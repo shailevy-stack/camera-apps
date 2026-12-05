@@ -1,0 +1,576 @@
+import Photos
+import SwiftUI
+
+enum EditTab: String, CaseIterable, Identifiable {
+    case light = "LIGHT", color = "COLOR", curve = "CURVE", texture = "TEXTURE", crop = "CROP"
+    var id: String { rawValue }
+}
+
+/// Loads a photo's base, keeps its recipe, renders the screen preview off the main thread.
+final class ProcessModel: ObservableObject {
+    let asset: PHAsset
+    @Published var recipe = EditRecipe() {
+        didSet { if recipe != oldValue { render(); scheduleSave() } }
+    }
+    @Published private(set) var image: UIImage?
+    @Published private(set) var original: UIImage?
+    @Published private(set) var label = "…"
+    @Published private(set) var failed = false
+    @Published private(set) var exporting = false
+    @Published var message: String?
+    /// While cropping, the preview shows the whole frame.
+    @Published var showWholeFrame = false { didSet { if showWholeFrame != oldValue { render() } } }
+
+    /// What the photo carries now; leaving the editor writes the photo only if this changed.
+    private var committed = EditRecipe()
+    private var full: EditBase?
+    private var preview: EditBase?
+    private let queue = DispatchQueue(label: "errorcam.process", qos: .userInitiated)
+    private var pending: EditRecipe?
+    private var rendering = false
+    private var saveWork: DispatchWorkItem?
+
+    init(asset: PHAsset) {
+        self.asset = asset
+        if let saved = MasterStore.recipe(for: asset.localIdentifier) { recipe = saved }
+        committed = MasterStore.appliedRecipe(for: asset.localIdentifier) ?? EditRecipe()
+    }
+
+    var imageAspect: CGFloat {
+        guard let e = full?.image.extent, e.height > 0 else { return 3.0 / 4.0 }
+        return e.width / e.height
+    }
+
+    func load() {
+        EditPipeline.loadBase(asset: asset) { [weak self] base in
+            guard let self else { return }
+            guard let base else { DispatchQueue.main.async { self.failed = true }; return }
+            let small = EditPipeline.preview(base)
+            let orig = Self.cg(EditPipeline.process(small, EditRecipe(), crop: false))
+            DispatchQueue.main.async {
+                self.full = base
+                self.preview = small
+                self.label = base.label
+                self.original = orig
+                self.render()
+            }
+        }
+    }
+
+    func reset() { recipe = EditRecipe() }
+
+    /// Latest-wins rendering: while one frame renders, only the newest recipe waits.
+    private func render() {
+        guard let preview else { return }
+        pending = recipe
+        guard !rendering else { return }
+        rendering = true
+        let whole = showWholeFrame
+        queue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                let r: EditRecipe? = DispatchQueue.main.sync {
+                    let p = self.pending
+                    self.pending = nil
+                    if p == nil { self.rendering = false }
+                    return p
+                }
+                guard let r else { return }
+                let img = Self.cg(EditPipeline.process(preview, r, crop: !whole))
+                DispatchQueue.main.async { self.image = img }
+            }
+        }
+    }
+
+    private static func cg(_ img: CIImage) -> UIImage? {
+        guard let cg = EditPipeline.context.createCGImage(img, from: img.extent,
+                                                          format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    private func scheduleSave() {
+        saveWork?.cancel()
+        let r = recipe, id = asset.localIdentifier
+        let w = DispatchWorkItem { MasterStore.save(r, for: id) }
+        saveWork = w
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6, execute: w)
+    }
+
+    /// Leaving the editor: the edit goes into the photo itself (a Photos edit — the original stays
+    /// underneath and can be reverted). Back to no edits = revert to the original.
+    func commit(_ done: @escaping () -> Void) {
+        let r = recipe
+        MasterStore.save(r, for: asset.localIdentifier)
+        guard r != committed, let full, !exporting else { done(); return }
+        exporting = true
+        let asset = self.asset
+        let neutral = r == EditRecipe()
+        queue.async { [weak self] in
+            let finish: (String?) -> Void = { err in
+                DispatchQueue.main.async {
+                    self?.exporting = false
+                    if let err { self?.message = err } else {
+                        self?.committed = r
+                        MasterStore.saveApplied(r, for: asset.localIdentifier)
+                        done()
+                    }
+                }
+            }
+            if neutral {
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest(for: asset).revertAssetContentToOriginal()
+                }, completionHandler: { ok, e in finish(ok ? nil : "ERR revert: \(e?.localizedDescription ?? "?")") })
+                return
+            }
+            guard let jpeg = EditPipeline.export(full, r), let adjustment = try? JSONEncoder().encode(r) else {
+                finish("ERR render failed"); return
+            }
+            let o = PHContentEditingInputRequestOptions()
+            o.isNetworkAccessAllowed = true
+            o.canHandleAdjustmentData = { $0.formatIdentifier == Self.adjustmentFormat }
+            asset.requestContentEditingInput(with: o) { input, _ in
+                guard let input else { finish("ERR Photos refused the edit"); return }
+                let out = PHContentEditingOutput(contentEditingInput: input)
+                out.adjustmentData = PHAdjustmentData(formatIdentifier: Self.adjustmentFormat, formatVersion: "1", data: adjustment)
+                do { try jpeg.write(to: out.renderedContentURL) } catch { finish("ERR write: \(error.localizedDescription)"); return }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest(for: asset).contentEditingOutput = out
+                }, completionHandler: { ok, e in finish(ok ? nil : "ERR save: \(e?.localizedDescription ?? "?")") })
+            }
+        }
+    }
+
+    static let adjustmentFormat = "ws.shai.errorcam.process"
+
+    /// A separate full-resolution JPEG copy in the errorcam album (the photo itself keeps its edit too).
+    func exportCopy() {
+        guard let full, !exporting else { return }
+        exporting = true
+        let r = recipe
+        queue.async { [weak self] in
+            let data = EditPipeline.export(full, r)
+            Task {
+                var msg = "EXPORTED AS A NEW PHOTO"
+                if let data {
+                    do { try await PhotoSaver.save(dng: nil, graded: data) } catch { msg = "ERR export: \(error.localizedDescription)" }
+                } else { msg = "ERR export failed" }
+                await MainActor.run {
+                    self?.exporting = false
+                    self?.message = msg
+                }
+            }
+        }
+    }
+}
+
+struct ProcessView: View {
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var model: ProcessModel
+    @State private var tab: EditTab = .light
+    @State private var showOriginal = false
+    @State private var curveChannel = 0
+
+    init(asset: PHAsset) {
+        _model = StateObject(wrappedValue: ProcessModel(asset: asset))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            imageArea
+            tabs
+            ScrollView { panel.padding(.horizontal, 16).padding(.vertical, 12) }
+                .frame(height: 250)
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear { model.load() }
+        .onChange(of: tab) { _, t in model.showWholeFrame = t == .crop }
+        .overlay(alignment: .top) {
+            if let m = model.message {
+                Text(m)
+                    .font(Mono.font(12, bold: true))
+                    .foregroundStyle(Theme.bg)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(m.hasPrefix("ERR") ? Theme.accent : Theme.text)
+                    .padding(.top, 50)
+                    .task(id: m) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        model.message = nil
+                    }
+            }
+        }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack {
+            Button(model.exporting ? "[SAVING…]" : "[DONE]") { model.commit { dismiss() } }
+                .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
+                .disabled(model.exporting)
+            Spacer()
+            VStack(spacing: 2) {
+                Text("PROCESS").font(Mono.font(13, bold: true)).foregroundStyle(Theme.text)
+                CapsLabel(text: "FROM \(model.label)", color: model.label == "JPG" ? Theme.secondary : Theme.accent, size: 9)
+            }
+            Spacer()
+            Button(model.exporting ? "[ … ]" : "[EXPORT]") { model.exportCopy() }
+                .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
+                .disabled(model.exporting || model.image == nil)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 48)
+    }
+
+    // MARK: Image
+
+    private var imageArea: some View {
+        GeometryReader { geo in
+            ZStack {
+                Theme.surface
+                if model.failed {
+                    Text("ERR could not load this photo").font(Mono.font(12)).foregroundStyle(Theme.accent)
+                } else if let img = (showOriginal ? model.original : model.image) {
+                    Image(uiImage: img).resizable().scaledToFit()
+                        .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
+                } else {
+                    Text("DEVELOPING…").font(Mono.font(12, bold: true)).foregroundStyle(Theme.muted)
+                }
+                if tab == .crop, model.image != nil {
+                    CropOverlay(crop: Binding(get: { model.recipe.crop ?? .full }, set: { model.recipe.crop = $0 }),
+                                aspect: aspectValue, imageAspect: model.imageAspect, bounds: geo.size)
+                }
+                if showOriginal {
+                    VStack { HStack { CapsLabel(text: "ORIGINAL", color: Theme.text); Spacer() }; Spacer() }.padding(10)
+                } else if tab != .crop {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button("[REVERT]") { model.reset() }
+                                .font(Mono.font(10, bold: true)).foregroundStyle(Theme.text)
+                                .padding(.horizontal, 6).padding(.vertical, 3)
+                                .background(Color.black.opacity(0.55))
+                        }
+                        Spacer()
+                    }
+                    .padding(8)
+                }
+            }
+            .contentShape(Rectangle())
+            // Hold the photo to see it without edits (not while cropping: the frame takes the touches).
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { _ in showOriginal = true }
+                .onEnded { _ in showOriginal = false },
+                     including: tab == .crop ? .subviews : .all)
+        }
+    }
+
+    // MARK: Tabs
+
+    private var tabs: some View {
+        HStack(spacing: 0) {
+            ForEach(EditTab.allCases) { t in
+                Button { tab = t } label: {
+                    Text(t.rawValue)
+                        .font(Mono.font(11, bold: tab == t))
+                        .foregroundStyle(tab == t ? Theme.text : Theme.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .overlay(alignment: .top) { Rectangle().fill(tab == t ? Theme.accent : .clear).frame(height: 2) }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+
+    @ViewBuilder private var panel: some View {
+        switch tab {
+        case .light:
+            VStack(spacing: 14) {
+                SliderRow(title: "EXPOSURE", value: $model.recipe.exposure, range: -4...4, format: "%+.2f")
+                SliderRow(title: "CONTRAST", value: $model.recipe.contrast)
+                SliderRow(title: "HIGHLIGHTS", value: $model.recipe.highlights)
+                SliderRow(title: "SHADOWS", value: $model.recipe.shadows)
+                SliderRow(title: "WHITES", value: $model.recipe.whites)
+                SliderRow(title: "BLACKS", value: $model.recipe.blacks)
+            }
+        case .color:
+            VStack(spacing: 14) {
+                SliderRow(title: "TEMP", value: $model.recipe.temperature)
+                SliderRow(title: "TINT", value: $model.recipe.tint)
+                SliderRow(title: "VIBRANCE", value: $model.recipe.vibrance)
+                SliderRow(title: "SATURATION", value: $model.recipe.saturation)
+                HStack {
+                    CapsLabel(text: "LOOK")
+                    Spacer()
+                    BoxedSegments(options: ["", "COL", "B&W", "NONE"],
+                                  selection: Binding(get: { model.recipe.look ?? "" },
+                                                     set: { model.recipe.look = $0.isEmpty ? nil : $0 })) {
+                        $0.isEmpty ? "AS SHOT" : $0
+                    }
+                }
+                SliderRow(title: "LOOK STRENGTH", value: $model.recipe.lookStrength, range: 0...1, neutral: 1)
+            }
+        case .curve:
+            VStack(spacing: 10) {
+                HStack {
+                    BoxedSegments(options: [0, 1, 2, 3], selection: $curveChannel) { ["RGB", "R", "G", "B"][$0] }
+                    Spacer()
+                    Button("[RESET]") { setCurve(CurvePoint.identity) }
+                        .font(Mono.font(11, bold: true)).foregroundStyle(Theme.muted)
+                }
+                CurveEditor(points: Binding(get: { curve }, set: { setCurve($0) }),
+                            color: [Theme.text, Color(hex: 0xFF4A3A), Color(hex: 0x3AD06A), Color(hex: 0x4A8CFF)][curveChannel])
+                    .frame(height: 190)
+                CapsLabel(text: "TAP TO ADD · DRAG · DOUBLE-TAP A POINT TO REMOVE", size: 8)
+            }
+        case .texture:
+            VStack(spacing: 14) {
+                SliderRow(title: "HALATION", value: $model.recipe.halation, range: 0...1)
+                SliderRow(title: "HALATION SIZE", value: $model.recipe.halationSize, range: 0...1, neutral: 0.5)
+                SliderRow(title: "GRAIN MELT", value: $model.recipe.melt, range: 0...1)
+                SliderRow(title: "MELT SIZE", value: $model.recipe.meltSize, range: 0...1, neutral: 0.5)
+            }
+        case .crop:
+            VStack(alignment: .leading, spacing: 12) {
+                CapsLabel(text: "RATIO")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    BoxedSegments(options: ["FREE", "ORIG", "1:1", "4:5", "3:4", "2:3", "16:9", "9:16"],
+                                  selection: Binding(get: { model.recipe.cropAspect ?? "FREE" },
+                                                     set: { setAspect($0) })) { $0 }
+                }
+                Button("[RESET CROP]") { model.recipe.crop = nil; model.recipe.cropAspect = nil }
+                    .font(Mono.font(11, bold: true)).foregroundStyle(Theme.muted)
+            }
+        }
+    }
+
+    private var resetAll: some View {
+        HStack {
+            Spacer()
+            Button("[RESET ALL EDITS]") { model.reset() }
+                .font(Mono.font(10, bold: true)).foregroundStyle(Theme.secondary)
+        }
+    }
+
+    // MARK: Curve / crop helpers
+
+    private var curve: [CurvePoint] {
+        switch curveChannel {
+        case 1: model.recipe.curveR
+        case 2: model.recipe.curveG
+        case 3: model.recipe.curveB
+        default: model.recipe.curveRGB
+        }
+    }
+
+    private func setCurve(_ p: [CurvePoint]) {
+        switch curveChannel {
+        case 1: model.recipe.curveR = p
+        case 2: model.recipe.curveG = p
+        case 3: model.recipe.curveB = p
+        default: model.recipe.curveRGB = p
+        }
+    }
+
+    /// Width ÷ height of the locked ratio, in pixels; nil = free.
+    private var aspectValue: CGFloat? {
+        switch model.recipe.cropAspect {
+        case nil, "FREE": return nil
+        case "ORIG": return model.imageAspect
+        case let s?:
+            let p = s.split(separator: ":").compactMap { Double($0) }
+            return p.count == 2 && p[1] > 0 ? CGFloat(p[0] / p[1]) : nil
+        }
+    }
+
+    private func setAspect(_ a: String) {
+        model.recipe.cropAspect = a == "FREE" ? nil : a
+        guard let ratio = aspectValue else { return }
+        // Largest centred rect of that ratio inside the current crop.
+        let c = model.recipe.crop ?? .full
+        let ia = model.imageAspect
+        var w = c.w, h = c.w * Double(ia / ratio)
+        if h > c.h { h = c.h; w = c.h * Double(ratio / ia) }
+        model.recipe.crop = CropRect(x: c.x + (c.w - w) / 2, y: c.y + (c.h - h) / 2, w: w, h: h)
+    }
+}
+
+// MARK: - Controls
+
+struct SliderRow: View {
+    let title: String
+    @Binding var value: Double
+    var range: ClosedRange<Double> = -1...1
+    var neutral: Double = 0
+    var format = "%+.0f"
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                CapsLabel(text: title, color: value == neutral ? Theme.secondary : Theme.text)
+                Spacer()
+                Text(display).font(Mono.font(12, bold: true)).foregroundStyle(value == neutral ? Theme.muted : Theme.accent)
+            }
+            Slider(value: $value, in: range)
+                .tint(Theme.accent)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { value = neutral }
+    }
+
+    private var display: String {
+        guard format == "%+.0f" else { return String(format: format, value) }
+        return String(format: range.lowerBound >= 0 ? "%.0f" : "%+.0f", value * 100)
+    }
+}
+
+/// Monotone curve with draggable points, drawn on a 4×4 grid.
+struct CurveEditor: View {
+    @Binding var points: [CurvePoint]
+    var color: Color
+    @State private var dragging: Int?
+
+    var body: some View {
+        GeometryReader { geo in
+            let s = geo.size
+            Canvas { ctx, size in
+                var grid = Path()
+                for i in 1..<4 {
+                    let f = CGFloat(i) / 4
+                    grid.move(to: CGPoint(x: size.width * f, y: 0)); grid.addLine(to: CGPoint(x: size.width * f, y: size.height))
+                    grid.move(to: CGPoint(x: 0, y: size.height * f)); grid.addLine(to: CGPoint(x: size.width, y: size.height * f))
+                }
+                ctx.stroke(grid, with: .color(Theme.line), lineWidth: 1)
+                var diag = Path()
+                diag.move(to: CGPoint(x: 0, y: size.height)); diag.addLine(to: CGPoint(x: size.width, y: 0))
+                ctx.stroke(diag, with: .color(Theme.hairline), lineWidth: 1)
+                let n = 128
+                let ys = EditPipeline.sampleCurve(points, n: n)
+                var curve = Path()
+                for i in 0..<n {
+                    let p = CGPoint(x: size.width * CGFloat(i) / CGFloat(n - 1), y: size.height * (1 - CGFloat(ys[i])))
+                    i == 0 ? curve.move(to: p) : curve.addLine(to: p)
+                }
+                ctx.stroke(curve, with: .color(color), lineWidth: 1.5)
+                for p in points {
+                    let c = CGPoint(x: size.width * p.x, y: size.height * (1 - p.y))
+                    ctx.stroke(Path(CGRect(x: c.x - 5, y: c.y - 5, width: 10, height: 10)), with: .color(color), lineWidth: 1.5)
+                }
+            }
+            .background(Theme.surface)
+            .overlay(Rectangle().stroke(Theme.border, lineWidth: 1))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { g in
+                    let p = CurvePoint(x: (g.location.x / s.width).clamped(to: 0...1), y: (1 - g.location.y / s.height).clamped(to: 0...1))
+                    if dragging == nil {
+                        if let i = nearest(g.startLocation, s) { dragging = i }
+                        else {
+                            points.append(p)
+                            points.sort { $0.x < $1.x }
+                            dragging = points.firstIndex(of: p)
+                        }
+                    }
+                    guard let i = dragging, points.indices.contains(i) else { return }
+                    var q = p
+                    // Ends stay at the ends; inner points stay between their neighbours.
+                    if i == 0 { q.x = 0 } else if i == points.count - 1 { q.x = 1 }
+                    else { q.x = q.x.clamped(to: (points[i - 1].x + 0.01)...(points[i + 1].x - 0.01)) }
+                    points[i] = q
+                }
+                .onEnded { _ in dragging = nil })
+            .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { t in
+                if let i = nearest(t.location, s), i != 0, i != points.count - 1 { points.remove(at: i) }
+            })
+        }
+    }
+
+    private func nearest(_ loc: CGPoint, _ s: CGSize) -> Int? {
+        var best: (Int, CGFloat)?
+        for (i, p) in points.enumerated() {
+            let d = hypot(s.width * p.x - loc.x, s.height * (1 - p.y) - loc.y)
+            if d < 24, d < (best?.1 ?? .infinity) { best = (i, d) }
+        }
+        return best?.0
+    }
+}
+
+/// Crop frame over the whole image: drag the corners to resize, inside to move.
+struct CropOverlay: View {
+    @Binding var crop: CropRect
+    var aspect: CGFloat?
+    var imageAspect: CGFloat
+    var bounds: CGSize
+    @State private var start: CropRect?
+    @State private var corner: Int?
+
+    /// Where the image sits inside the view (scaled to fit).
+    private var frame: CGRect {
+        let s = min(bounds.width / imageAspect, bounds.height)
+        let w = s * imageAspect, h = s
+        return CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+
+    var body: some View {
+        let f = frame
+        let r = CGRect(x: f.minX + crop.x * f.width, y: f.minY + crop.y * f.height,
+                       width: crop.w * f.width, height: crop.h * f.height)
+        ZStack {
+            Path { p in
+                p.addRect(f)
+                p.addRect(r)
+            }
+            .fill(Color.black.opacity(0.6), style: FillStyle(eoFill: true))
+            Rectangle().stroke(Theme.text, lineWidth: 1).frame(width: r.width, height: r.height).position(x: r.midX, y: r.midY)
+            Path { p in
+                for i in 1..<3 {
+                    let fx = r.minX + r.width * CGFloat(i) / 3, fy = r.minY + r.height * CGFloat(i) / 3
+                    p.move(to: CGPoint(x: fx, y: r.minY)); p.addLine(to: CGPoint(x: fx, y: r.maxY))
+                    p.move(to: CGPoint(x: r.minX, y: fy)); p.addLine(to: CGPoint(x: r.maxX, y: fy))
+                }
+            }
+            .stroke(Theme.text.opacity(0.3), lineWidth: 0.5)
+            ForEach(0..<4, id: \.self) { i in
+                Rectangle().fill(Theme.accent).frame(width: 14, height: 14)
+                    .position(x: i % 2 == 0 ? r.minX : r.maxX, y: i < 2 ? r.minY : r.maxY)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 1)
+            .onChanged { g in
+                if start == nil {
+                    start = crop
+                    let corners = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
+                                   CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)]
+                    corner = corners.indices.first { hypot(corners[$0].x - g.startLocation.x, corners[$0].y - g.startLocation.y) < 34 }
+                }
+                guard let s0 = start else { return }
+                let dx = Double(g.translation.width / f.width), dy = Double(g.translation.height / f.height)
+                var c = s0
+                if let k = corner {
+                    var x0 = s0.x, y0 = s0.y, x1 = s0.x + s0.w, y1 = s0.y + s0.h
+                    if k % 2 == 0 { x0 += dx } else { x1 += dx }
+                    if k < 2 { y0 += dy } else { y1 += dy }
+                    x0 = x0.clamped(to: 0...1); x1 = x1.clamped(to: 0...1); y0 = y0.clamped(to: 0...1); y1 = y1.clamped(to: 0...1)
+                    var w = max(x1 - x0, 0.05), h = max(y1 - y0, 0.05)
+                    if let a = aspect {
+                        let hFromW = w * Double(imageAspect / a)
+                        if hFromW <= h { h = hFromW } else { w = h * Double(a / imageAspect) }
+                    }
+                    // Keep the opposite corner fixed.
+                    let ax = k % 2 == 0 ? s0.x + s0.w : s0.x, ay = k < 2 ? s0.y + s0.h : s0.y
+                    c = CropRect(x: k % 2 == 0 ? ax - w : ax, y: k < 2 ? ay - h : ay, w: w, h: h)
+                    if c.x < 0 || c.y < 0 || c.x + c.w > 1.0001 || c.y + c.h > 1.0001 { return }
+                } else {
+                    c.x = (s0.x + dx).clamped(to: 0...(1 - s0.w))
+                    c.y = (s0.y + dy).clamped(to: 0...(1 - s0.h))
+                }
+                crop = c
+            }
+            .onEnded { _ in start = nil; corner = nil })
+    }
+}

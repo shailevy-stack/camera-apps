@@ -7,6 +7,8 @@ struct SensorLimits: Equatable {
     var minDuration: Double = 1.0 / 40000
     /// Longest single real exposure: the device maximum, capped at 1 s.
     var maxDuration: Double = 1
+    /// AUTO's preferred shutter: about 1/(2 × focal length), never slower than 1/30.
+    var handheld: Double = 1.0 / 50
 }
 
 /// One press of the shutter: what the sensor really does, and what errorcam does digitally on top.
@@ -30,6 +32,8 @@ struct ExposurePlan: Equatable {
     var floorStops: Double = 0
     /// The sensor couldn't get enough light (longest shutter, highest ISO): pushed this many stops beyond DEPTH.
     var extraPush: Double = 0
+    /// LIVE ND: the frames come from the video stream back to back and are averaged.
+    var video = false
 
     var span: Double { frames <= 1 ? duration : interval * Double(frames - 1) + duration }
     var effectiveISO: Double { iso * pow(2, push) }
@@ -49,23 +53,25 @@ enum ExposurePlanner {
 
     /// - k: correct exposure for the scene, ISO × seconds, EV comp included.
     /// - depth: stops of digital ND.
-    /// - shutter: the user's shutter in seconds; nil = automatic (one frame, as fast as DEPTH asks).
+    /// - shutter: the user's shutter in seconds; nil = automatic (one frame, exposed like a normal camera
+    ///   would — handheld shutter, ISO as low as the light allows — then starved by DEPTH).
     static func plan(k: Double, depth: Double, shutter: Double?, limits L: SensorLimits) -> ExposurePlan {
         let e = k / pow(2, depth)        // light the sensor should get per frame
 
         guard let t = shutter else {
-            let f = frameAtMaxISO(e, L)
+            let f = frameAuto(e, L)
             return finish(ExposurePlan(iso: f.iso, duration: f.duration, frames: 1, interval: 0, push: 0,
                                        floorStops: f.floor), k: k, depth: depth)
         }
 
-        if t <= L.maxDuration {
-            let iso = e / t
+        if t <= L.maxDuration * 1.02 {                // "1 s" on a sensor whose limit is 0.9999 s is still one frame
+            let single = min(t, L.maxDuration)
+            let iso = e / single
             if iso <= L.maxISO && iso >= L.minISO {
-                return finish(ExposurePlan(iso: iso, duration: t, frames: 1, interval: 0, push: 0), k: k, depth: depth)
+                return finish(ExposurePlan(iso: iso, duration: single, frames: 1, interval: 0, push: 0), k: k, depth: depth)
             }
             if iso > L.maxISO {          // too dark for this shutter: max ISO, and the push goes deeper
-                return finish(ExposurePlan(iso: L.maxISO, duration: t, frames: 1, interval: 0, push: 0), k: k, depth: depth)
+                return finish(ExposurePlan(iso: L.maxISO, duration: single, frames: 1, interval: 0, push: 0), k: k, depth: depth)
             }
             // Too bright for one frame this long: fall through to a stack of short frames.
         }
@@ -77,6 +83,28 @@ enum ExposurePlanner {
                                    floorStops: f.floor), k: k, depth: depth)
     }
 
+    /// LIVE ND (like OM System's): consecutive video frames over the whole shutter time, averaged.
+    /// Each frame fills its 1/30 s slot unless DEPTH asks for less light than the lowest ISO allows —
+    /// then the frames get shorter, the slots get gaps, and motion starts to strobe.
+    static func liveND(k: Double, depth: Double, shutter t: Double, limits L: SensorLimits,
+                       frameDuration fd: Double) -> ExposurePlan {
+        let e = k / pow(2, depth)
+        var dur = min(fd, t)
+        var iso = e / dur
+        var floor = 0.0
+        if iso > L.maxISO { iso = L.maxISO }
+        if iso < L.minISO {
+            iso = L.minISO
+            dur = e / L.minISO
+            if dur < L.minDuration { floor = log2(L.minDuration / dur); dur = L.minDuration }
+        }
+        let n = Int((t / fd).rounded()).clamped(to: 2...120)
+        var p = finish(ExposurePlan(iso: iso, duration: dur, frames: n, interval: fd, push: 0, floorStops: floor),
+                       k: k, depth: depth)
+        p.video = true
+        return p
+    }
+
     /// What the viewfinder runs at: the real plan when it fits a live frame, otherwise
     /// a shallower, shorter version of it that the develop push makes up for.
     static func preview(k: Double, depth: Double, capture: ExposurePlan, limits L: SensorLimits) -> ExposurePlan {
@@ -85,8 +113,27 @@ enum ExposurePlanner {
         }
         var pl = L
         pl.maxDuration = min(L.maxDuration, previewMaxDuration)
-        let f = frameAtMaxISO(k / pow(2, min(depth, previewDepthCap)), pl)
+        pl.handheld = min(L.handheld, previewMaxDuration)
+        let f = frameAuto(k / pow(2, min(depth, previewDepthCap)), pl)
         return finish(ExposurePlan(iso: f.iso, duration: f.duration, frames: 1, interval: 0, push: 0), k: k, depth: depth)
+    }
+
+    /// AUTO: the cleanest frame for this much light. Handheld shutter first and the ISO it needs;
+    /// in bright light lower ISO then a shorter shutter; in the dark max ISO, then a slower shutter
+    /// (down to 1/4 s), then the push makes up the rest.
+    private static func frameAuto(_ e: Double, _ L: SensorLimits) -> (iso: Double, duration: Double, floor: Double) {
+        var t = min(L.handheld, L.maxDuration)
+        let iso = e / t
+        if iso < L.minISO {
+            t = e / L.minISO
+            if t < L.minDuration { return (L.minISO, L.minDuration, log2(L.minISO * L.minDuration / e)) }
+            return (L.minISO, t, 0)
+        }
+        if iso > L.maxISO {
+            t = min(e / L.maxISO, max(t, min(0.25, L.maxDuration)))
+            return (L.maxISO, t, 0)
+        }
+        return (iso, t, 0)
     }
 
     /// Prefer the highest ISO; shorten the shutter first, then lower the ISO when the shutter bottoms out.
