@@ -770,9 +770,13 @@ extension ErrorCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
         histogramContext.render(output, toBitmap: &bins, rowBytes: count * 16,
                                 bounds: CGRect(x: 0, y: 0, width: count, height: 1),
                                 format: .RGBAf, colorSpace: nil)
-        var lum = (0..<count).map { i in 0.3 * bins[i * 4] + 0.59 * bins[i * 4 + 1] + 0.11 * bins[i * 4 + 2] }
-        let peak = max(lum.max() ?? 1, 1e-6)
-        lum = lum.map { min(1, sqrt($0 / peak)) }
+        var lum = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let r: Float = bins[i * 4], g: Float = bins[i * 4 + 1], b: Float = bins[i * 4 + 2]
+            lum[i] = 0.3 * r + 0.59 * g + 0.11 * b
+        }
+        let peak: Float = max(lum.max() ?? 1, 1e-6)
+        lum = lum.map { (v: Float) -> Float in min(1, (v / peak).squareRoot()) }
         DispatchQueue.main.async { self.histogram = lum }
     }
 }
