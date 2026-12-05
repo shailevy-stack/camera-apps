@@ -492,7 +492,9 @@ struct CurveEditor: View {
     private func nearest(_ loc: CGPoint, _ s: CGSize) -> Int? {
         var best: (Int, CGFloat)?
         for (i, p) in points.enumerated() {
-            let d = hypot(s.width * p.x - loc.x, s.height * (1 - p.y) - loc.y)
+            let dx: CGFloat = s.width * CGFloat(p.x) - loc.x
+            let dy: CGFloat = s.height * CGFloat(1 - p.y) - loc.y
+            let d: CGFloat = (dx * dx + dy * dy).squareRoot()
             if d < 24, d < (best?.1 ?? .infinity) { best = (i, d) }
         }
         return best?.0
