@@ -4,7 +4,7 @@ name: ShaiCam → TestFlight
 on:
   push:
     branches: [main]
-    paths: ['shaicam/**', '!shaicam/**/*.md', '!shaicam/*.command']
+    paths: ['shaicam/**', '.github/workflows/**', '!shaicam/**/*.md', '!shaicam/*.command']
   workflow_dispatch:
     inputs:
       upload:

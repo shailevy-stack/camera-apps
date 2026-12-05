@@ -21,8 +21,9 @@ jobs:
       run:
         working-directory: ${{ inputs.folder }}
     env:
-      KEY_PATH: ${{ github.workspace }}/../AuthKey.p8
-      ARCHIVE: ${{ github.workspace }}/../app.xcarchive
+      KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+      ARCHIVE: ${{ runner.temp }}/app.xcarchive
+      LOGS: ${{ runner.temp }}/logs
     steps:
       - uses: actions/checkout@v4
 
@@ -33,13 +34,41 @@ jobs:
 
       - name: Tools
         run: |
+          ls -d /Applications/Xcode*.app
           xcodebuild -version
           brew install xcodegen
+          mkdir -p "$LOGS"
 
       - name: API key
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: printf '%s\n' "$ASC_KEY_P8" > "$KEY_PATH"
+
+      - name: Check API key (prints no secrets)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          pip3 install --quiet --break-system-packages pyjwt cryptography 2>/dev/null || pip3 install --quiet pyjwt cryptography
+          python3 - <<'PY'
+          import os, re, time, json, urllib.request, jwt
+          kid, iss, team, path = (os.environ[k].strip() for k in ("ASC_KEY_ID","ASC_ISSUER_ID","TEAM_ID","KEY_PATH"))
+          key = open(path).read()
+          print("key id: 10 chars" if re.fullmatch(r"[A-Z0-9]{10}", kid) else f"key id: WRONG FORMAT (len {len(kid)})")
+          print("issuer id: uuid" if re.fullmatch(r"[0-9a-f-]{36}", iss) else f"issuer id: WRONG FORMAT (len {len(iss)})")
+          print("team id: 10 chars" if re.fullmatch(r"[A-Z0-9]{10}", team) else f"team id: WRONG FORMAT (len {len(team)})")
+          print("p8: BEGIN/END ok" if "BEGIN PRIVATE KEY" in key and "END PRIVATE KEY" in key else "p8: MISSING BEGIN/END lines")
+          tok = jwt.encode({"iss": iss, "iat": int(time.time()), "exp": int(time.time())+600, "aud": "appstoreconnect-v1"}, key, algorithm="ES256", headers={"kid": kid})
+          for url in ("https://api.appstoreconnect.apple.com/v1/apps?fields[apps]=bundleId,name",
+                      "https://api.appstoreconnect.apple.com/v1/certificates?fields[certificates]=certificateType,displayName&limit=50"):
+              try:
+                  r = urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + tok}))
+                  d = json.load(r)["data"]
+                  print("OK", url.split("/v1/")[1].split("?")[0], [x["attributes"] for x in d])
+              except urllib.error.HTTPError as e:
+                  print("FAIL", url.split("/v1/")[1].split("?")[0], e.code, e.read()[:300])
+          PY
 
       - name: Generate project
         run: xcodegen generate
@@ -58,15 +87,15 @@ jobs:
             -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION=$BUILD \
-            archive > ../archive.log 2>&1
+            archive > $LOGS/archive.log 2>&1
           STATUS=$?
           {
             echo "### ${{ inputs.project }} build $BUILD"
             echo '```'
-            grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" ../archive.log | sort -u | head -80
+            grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" $LOGS/archive.log | sort -u | head -80
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" ../archive.log | sort -u | head -80
+          grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" $LOGS/archive.log | sort -u | head -80
           exit $STATUS
 
       - name: Upload to TestFlight
@@ -76,7 +105,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           TEAM_ID: ${{ secrets.TEAM_ID }}
         run: |
-          cat > ../ExportOptions.plist <<PLIST
+          cat > $RUNNER_TEMP/ExportOptions.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
@@ -89,18 +118,18 @@ jobs:
           </dict></plist>
           PLIST
           set +e
-          xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist ../ExportOptions.plist \
-            -exportPath ../export -allowProvisioningUpdates \
+          xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist $RUNNER_TEMP/ExportOptions.plist \
+            -exportPath $RUNNER_TEMP/export -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            > ../upload.log 2>&1
+            > $LOGS/upload.log 2>&1
           STATUS=$?
           {
             echo "### Upload"
             echo '```'
-            grep -iE "error|upload succeeded|uploaded|EXPORT (SUCCEEDED|FAILED)" ../upload.log | sort -u | head -40
+            grep -iE "error|upload succeeded|uploaded|EXPORT (SUCCEEDED|FAILED)" $LOGS/upload.log | sort -u | head -40
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          grep -iE "error|upload succeeded|uploaded|EXPORT (SUCCEEDED|FAILED)" ../upload.log | sort -u | head -40
+          grep -iE "error|upload succeeded|uploaded|EXPORT (SUCCEEDED|FAILED)" $LOGS/upload.log | sort -u | head -40
           exit $STATUS
 
       - name: Keep logs
@@ -109,8 +138,7 @@ jobs:
         with:
           name: logs-${{ inputs.folder }}
           path: |
-            ${{ github.workspace }}/../archive.log
-            ${{ github.workspace }}/../upload.log
+            ${{ runner.temp }}/logs/
           if-no-files-found: ignore
 
       - name: Remove key

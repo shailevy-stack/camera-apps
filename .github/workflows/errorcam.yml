@@ -4,7 +4,7 @@ name: errorcam → TestFlight
 on:
   push:
     branches: [main]
-    paths: ['errorcam/**', '!errorcam/**/*.md', '!errorcam/*.command']
+    paths: ['errorcam/**', '.github/workflows/**', '!errorcam/**/*.md', '!errorcam/*.command']
   workflow_dispatch:
     inputs:
       upload:
