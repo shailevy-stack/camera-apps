@@ -10,8 +10,8 @@ AR="$BASE/errorcam-$BUILD.xcarchive"
 mkdir -p "$BASE"
 {
   echo "== $(date)  team ${TEAM:-MISSING}  build $BUILD"
-  if [ -z "$TEAM" ] || [ "$TEAM" = "6WF3NGGX23" ]; then
-    echo "error: put the paid team id in team.txt (the free Personal Team can't upload to TestFlight)"
+  if [ -z "$TEAM" ]; then
+    echo "error: put the team id in team.txt"
   else
     xcodegen generate --quiet && echo "xcodegen OK"
     xcodebuild -project errorcam.xcodeproj -scheme errorcam -configuration Release \
