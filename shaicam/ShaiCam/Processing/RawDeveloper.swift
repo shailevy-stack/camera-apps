@@ -1,0 +1,276 @@
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import ImageIO
+import UIKit
+
+/// What the LUT is applied to.
+enum BaseLook: String, CaseIterable, Identifiable {
+    /// From the RAW, with Apple's default develop (tone curve, local tone mapping).
+    case natural = "Natural"
+    /// From the RAW, no contrast boost or local tone mapping: the flattest start for your own grade.
+    case neutral = "Neutral"
+    /// Fallback: Apple's processed photo with the LUT on top (the RAW isn't used).
+    case apple = "Apple"
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .natural: "Natural · from RAW"
+        case .neutral: "Neutral · from RAW"
+        case .apple: "Apple processed"
+        }
+    }
+
+    /// Reads old saved values too.
+    static func from(_ stored: String?) -> BaseLook {
+        switch stored {
+        case "Neutral", "Flat": .neutral
+        case "Apple": .apple
+        default: .natural
+        }
+    }
+}
+
+struct DevelopOptions {
+    var look: BaseLook
+    var grade: Grade?
+    /// Target size of the graded HEIC.
+    var heicMegapixels: Double
+    /// Centre crop factor (2 = 48 mm from the main camera).
+    var crop: CGFloat
+    /// Selfies are saved mirrored, the way the viewfinder shows them.
+    var mirror: Bool
+    /// Median brightness (sRGB-encoded luma) of the live frame at the shutter press.
+    /// The RAW develop is exposed to land on it, so the photo keeps the metered brightness.
+    var targetMidtone: Float? = nil
+    /// Sensor RAW (one frame, no Apple tone mapping): locally pull bright areas down,
+    /// like Lightroom's Highlights slider.
+    var recoverHighlights = false
+    /// The look to shoot with (profile + settings), rendered by the same engine as Process.
+    /// `grade` is the LUT for its profile.
+    var recipe = EditRecipe()
+}
+
+enum RawDeveloper {
+    private static let context = CIContext(options: [.cacheIntermediates: false])
+
+    struct Output {
+        let heic: Data?
+        let thumbnail: UIImage?
+        /// Developed image before the LUT (cropped, mirrored) — used to calibrate the preview.
+        var base: CIImage? = nil
+        /// RAW-only shots: a screen-size JPEG of the photo with its look, for the in-app gallery.
+        var preview: Data? = nil
+    }
+
+    /// Grade Apple's processed photo (HEIC from the camera).
+    static func developProcessed(_ data: Data, metadata: [String: Any], options: DevelopOptions) -> Output? {
+        guard var image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
+        image = crop(image, by: options.crop)
+        // Same exposure anchor as the RAW develop: land on the live view's midtone.
+        if let target = options.targetMidtone, target > 0.02,
+           let sample = MatchSampler.sample(image), let mid = MatchSampler.midtone(sample), mid > 0.005 {
+            let ev = log2(srgbToLinear(target) / srgbToLinear(mid)).clamped(to: -2...2)
+            if abs(ev) > 0.05 {
+                let f = CIFilter.exposureAdjust()
+                f.inputImage = image
+                f.ev = ev
+                if let out = f.outputImage { image = out.cropped(to: image.extent) }
+            }
+        }
+        let mp = Double(image.extent.width * image.extent.height) / 1_000_000
+        if mp > options.heicMegapixels * 1.05 {
+            let scale = Float(sqrt(options.heicMegapixels / mp))
+            let f = CIFilter.lanczosScaleTransform()
+            f.inputImage = image
+            f.scale = scale
+            f.aspectRatio = 1
+            if let out = f.outputImage { image = out }
+        }
+        return finish(image, metadata: metadata, options: options, thumbnailOnly: false)
+    }
+
+    /// Develop the RAW (DNG) ourselves.
+    static func develop(dng: Data, metadata: [String: Any], options: DevelopOptions,
+                        thumbnailOnly: Bool) -> Output? {
+        guard let raw = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image") else { return nil }
+        let shot = EditPipeline.AsShot(temperature: raw.neutralTemperature, tint: raw.neutralTint)
+        EditPipeline.configure(raw, options.recipe, asShot: shot)   // EDR headroom + the look's WB, if any
+
+        // Develop at (about) the output size instead of full res and scaling later: far faster.
+        let c = max(options.crop, 1)
+        let native = raw.nativeSize
+        let nativeMP = Double(native.width * native.height) / 1_000_000
+        let croppedMP = nativeMP / Double(c * c)
+        // Anchor the develop's exposure to what the camera metered (the live view).
+        if let target = options.targetMidtone, target > 0.02 {
+            anchorExposure(raw, target: target, crop: c, native: native)
+        }
+
+        if thumbnailOnly {   // RAW only: just a screen-size preview with the look
+            raw.scaleFactor = Float(min(1, 1600 * c / max(native.width, native.height)))
+        } else if croppedMP > options.heicMegapixels * 1.05 {
+            raw.scaleFactor = Float(sqrt(options.heicMegapixels / croppedMP))
+        }
+
+        guard let developed = raw.outputImage else { return nil }   // already upright
+        let cropped = crop(developed, by: c)
+        // Plain develop (for calibrating the viewfinder), and the photo with the look applied.
+        var base = rollOffHighlights(cropped)
+        if options.recoverHighlights { base = recoverHighlights(base) }
+        var look = options.recipe
+        if options.recoverHighlights { look.highlights = max(-1, look.highlights - 0.4) }
+        let noise = EditPipeline.noiseContext(raw, iso: EditPipeline.NoiseContext.iso(from: metadata))
+        let image = EditPipeline.process(cropped, look, applier: options.grade.map { LUTApplier(grade: $0) }, noise: noise)
+        return finish(image, base: base, metadata: metadata, options: options, thumbnailOnly: thumbnailOnly)
+    }
+
+    /// Two quick low-res passes: measure the developed midtone and set `raw.exposure`
+    /// so it matches the live frame's midtone.
+    private static func anchorExposure(_ raw: CIRAWFilter, target: Float, crop c: CGFloat, native: CGSize) {
+        let longSide = max(native.width, native.height) / c
+        raw.scaleFactor = Float(min(1, 256 / max(longSide, 1)))
+        var ev: Float = 0
+        for _ in 0..<2 {
+            raw.exposure = ev
+            guard let img = raw.outputImage,
+                  let sample = MatchSampler.sample(crop(img, by: c)),
+                  let mid = MatchSampler.midtone(sample), mid > 0.005 else { return }
+            let step = log2(srgbToLinear(target) / srgbToLinear(mid))
+            ev = (ev + step).clamped(to: -3...3)
+            if abs(step) < 0.05 { break }
+        }
+        raw.exposure = ev
+        raw.scaleFactor = 1
+    }
+
+    private static func srgbToLinear(_ v: Float) -> Float {
+        v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+    }
+
+    // MARK: - Highlight roll-off
+
+    /// Brightest-channel shoulder: below the knee nothing changes; above it, the RAW's highlight
+    /// headroom is compressed smoothly into white (and gently desaturated, like film),
+    /// instead of being cut off.
+    private static let shoulder = CIColorKernel(source: """
+        kernel vec4 shaiShoulder(__sample p, float k, float W) {
+            float L = max(max(p.r, p.g), p.b);
+            if (L <= k) { return p; }
+            float s = 1.0 - k;
+            float x = (L - k) / s;
+            float y = x * (1.0 + x / (W * W)) / (1.0 + x);
+            float Lo = k + s * min(y, 1.0);
+            vec3 c = p.rgb * (Lo / L);
+            float t = clamp((L - k) / (s * W), 0.0, 1.0);
+            c = mix(c, vec3(Lo), t * t * 0.6);
+            return vec4(c, p.a);
+        }
+        """)
+
+    static func rollOffHighlights(_ image: CIImage) -> CIImage {
+        rollOffHighlights(image, peak: measurePeak(image))
+    }
+
+    /// Brightest channel value in the image (measured on a small copy; one GPU readback).
+    static func measurePeak(_ image: CIImage) -> Float {
+        let e = image.extent
+        guard e.width > 0 else { return 1 }
+        let scale = min(1, 512 / max(e.width, e.height))
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let m = CIFilter.areaMaximum()
+        m.inputImage = small
+        m.extent = small.extent
+        guard let out = m.outputImage else { return 1 }
+        var px = [Float](repeating: 0, count: 4)
+        context.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBAf, colorSpace: nil)   // working space: linear, unclamped
+        return max(px[0], px[1], px[2])
+    }
+
+    static func rollOffHighlights(_ image: CIImage, peak: Float) -> CIImage {
+        let e = image.extent
+        guard e.width > 0, let kernel = shoulder, peak > 1.01 else { return image }
+        let knee: Float = 0.5                              // linear (≈ 73% in sRGB)
+        let W = max((min(peak, 16) - knee) / (1 - knee), 1.01)
+        return kernel.apply(extent: e, arguments: [image, knee, W])?.cropped(to: e) ?? image
+    }
+
+    private static func recoverHighlights(_ image: CIImage) -> CIImage {
+        let e = image.extent
+        let f = CIFilter.highlightShadowAdjust()
+        f.inputImage = image.clampedToExtent()
+        f.highlightAmount = 0.6                                   // 1 = unchanged
+        f.shadowAmount = 0
+        f.radius = Float(max(e.width, e.height) / 150)           // local, scales with output size
+        return f.outputImage?.cropped(to: e) ?? image
+    }
+
+    // MARK: - Shared steps
+
+    private static func crop(_ image: CIImage, by factor: CGFloat) -> CIImage {
+        guard factor > 1 else { return image }
+        let e = image.extent
+        let w = (e.width / factor).rounded(), h = (e.height / factor).rounded()
+        let rect = CGRect(x: (e.midX - w / 2).rounded(), y: (e.midY - h / 2).rounded(), width: w, height: h)
+        return image.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+    }
+
+    private static func finish(_ input: CIImage, base inputBase: CIImage? = nil, metadata: [String: Any],
+                               options: DevelopOptions, thumbnailOnly: Bool) -> Output? {
+        func mirrored(_ img: CIImage) -> CIImage {
+            guard options.mirror else { return img }
+            let e = img.extent
+            return img.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -e.maxX - e.minX, y: 0))
+        }
+        var image = mirrored(input)
+        let base: CIImage
+        if let inputBase {
+            base = mirrored(inputBase)                       // look already applied to `image`
+        } else {
+            base = image
+            if let grade = options.grade, !thumbnailOnly { image = LUTApplier(grade: grade).apply(image) }
+        }
+
+        let thumbnail = makeThumbnail(image)
+        if thumbnailOnly {
+            let preview = (options.recipe.isNeutral && options.crop <= 1) ? nil : context.jpegRepresentation(
+                of: image, colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!,
+                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85])
+            return Output(heic: nil, thumbnail: thumbnail, base: base, preview: preview)
+        }
+
+        // Keep EXIF (lens, ISO, shutter…), but pixels are already rotated.
+        var props = metadata
+        props[kCGImagePropertyOrientation as String] = 1
+        if var tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+            tiff[kCGImagePropertyTIFFOrientation as String] = 1
+            props[kCGImagePropertyTIFFDictionary as String] = tiff
+        }
+        if options.crop > 1, var exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+            if let f = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? Int {
+                exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] = Int(CGFloat(f) * options.crop)
+            }
+            exif[kCGImagePropertyExifDigitalZoomRatio as String] = Double(options.crop)
+            props[kCGImagePropertyExifDictionary as String] = exif
+        }
+        props.removeValue(forKey: kCGImagePropertyDNGDictionary as String)
+        props.removeValue(forKey: kCGImagePropertyMakerAppleDictionary as String)
+        image = image.settingProperties(props)
+
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+        let heic = context.heifRepresentation(
+            of: image, format: .RGBA8, colorSpace: p3,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.9])
+        return Output(heic: heic, thumbnail: thumbnail, base: base)
+    }
+
+    private static func makeThumbnail(_ image: CIImage) -> UIImage? {
+        let e = image.extent
+        guard e.width > 0, e.height > 0 else { return nil }
+        let s = 240 / max(e.width, e.height)
+        let small = image.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        guard let cg = context.createCGImage(small, from: small.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}

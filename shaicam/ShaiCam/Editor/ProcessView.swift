@@ -1,0 +1,643 @@
+import SwiftUI
+import Photos
+
+/// Non-destructive RAW processing: profile (LUT) + settings, saved in the app, exported as HEIC or JPEG.
+struct ProcessView: View {
+    let asset: PHAsset
+    @EnvironmentObject private var luts: LUTStore
+    @EnvironmentObject private var edits: EditStore
+    @Environment(\.dismiss) private var dismiss
+
+    @StateObject private var engine = ProcessEngine()
+    @StateObject private var tiles = LUTStripModel()
+    @State private var recipe = EditRecipe()
+    @State private var loaded = false
+    @State private var panel: Panel = .profile
+    @State private var showOriginal = false
+    @State private var askPresetName = false
+    @State private var presetName = ""
+    /// The preset this edit started from (applied here, or shot with) — offered for updating.
+    @State private var basedOn: UUID?
+    @State private var askUpdateOrNew = false
+    @State private var exporting = false
+    @State private var toast: String?
+
+    enum Panel: String, CaseIterable, Identifiable {
+        case profile = "PROFILE", light = "LIGHT", color = "COLOR", curve = "CURVE", split = "SPLIT TONE",
+             effects = "MIST", texture = "TEXTURE", crop = "CROP", presets = "PRESETS"
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            imageArea
+            tabs
+            panelContent
+                .frame(height: 216)
+        }
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear(perform: load)
+        .onChange(of: panel) { _, p in
+            setTiles(p == .profile)
+            engine.setCropEditing(p == .crop)
+        }
+        .onChange(of: recipe) { _, new in
+            guard loaded else { return }
+            render()
+            if new.profileStrength != tilesStrength { updateTileGrades() }
+        }
+        .task(id: recipe) {
+            guard loaded else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            edits.save(recipe, for: asset.localIdentifier)
+        }
+        .onDisappear {
+            guard loaded else { return }
+            let id = asset.localIdentifier, r = recipe, store = edits
+            store.save(r, for: id)
+            engine.snapshotJPEG { data in
+                MainActor.assumeIsolated { if let data, !r.isNeutral { store.savePreview(data, for: id) } }
+            }
+        }
+        .confirmationDialog(basedOnPreset.map { "Save “\($0.name)”?" } ?? "Save preset",
+                            isPresented: $askUpdateOrNew, titleVisibility: .visible) {
+            if let p = basedOnPreset {
+                Button("Update “\(p.name)”") {
+                    edits.updatePreset(p.id, from: recipe, asShotTemp: shotTemp, asShotTint: shotTint)
+                    toast = "Updated \(p.name)"
+                }
+            }
+            Button("Save as new preset…") { presetName = ""; askPresetName = true }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let carried = PresetGroup.modified(in: recipe).map(\.label)
+            Text(carried.isEmpty ? "Nothing has been changed yet." : "Carries: " + carried.joined(separator: ", "))
+        }
+        .alert("Save preset", isPresented: $askPresetName) {
+            TextField("Name", text: $presetName)
+            Button("Save") {
+                basedOn = edits.addPreset(name: presetName, from: recipe, asShotTemp: shotTemp, asShotTint: shotTint)
+                presetName = ""
+                toast = "Preset saved"
+            }
+            Button("Cancel", role: .cancel) { presetName = "" }
+        } message: {
+            let carried = PresetGroup.modified(in: recipe).map(\.label)
+            Text(carried.isEmpty ? "Nothing has been changed yet." : "Carries: " + carried.joined(separator: ", "))
+        }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left").font(.system(size: 17, weight: .light))
+                    .frame(width: 44, height: 44)
+            }
+            .foregroundStyle(Theme.text)
+            .accessibilityLabel("Done")
+            CameraButton()
+            Spacer()
+            CapsLabel(text: "PROCESS", color: Theme.text, size: 11)
+            Spacer()
+            Menu {
+                ForEach(EditPipeline.Format.allCases) { f in
+                    Button("Export \(f.rawValue)") { export(f) }
+                }
+            } label: {
+                Group {
+                    if exporting {
+                        ProgressView().tint(Theme.text)
+                    } else {
+                        Text("EXPORT").font(.system(size: 11, weight: .semibold)).tracking(1.5)
+                    }
+                }
+                .foregroundStyle(Theme.accent)
+                .frame(height: 44)
+                .padding(.horizontal, 8)
+            }
+            .disabled(exporting || !loaded)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 52)
+    }
+
+    // MARK: - Image
+
+    private var imageArea: some View {
+        ZStack {
+            Color.black
+            EditorCanvas(renderer: engine.renderer)
+                .opacity(engine.ready ? 1 : 0)
+            if panel == .crop && engine.ready {
+                CropOverlay(crop: Binding(get: { recipe.crop ?? .full },
+                                          set: { recipe.crop = $0.isFull ? nil : $0 }),
+                            ratio: cropRatio, imageSize: engine.imageSize)
+            }
+            if let error = engine.loadError {
+                Text(error).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+            } else if !engine.ready {
+                ProgressView().tint(Theme.text)
+            }
+            VStack {
+                if showOriginal {
+                    CapsLabel(text: "AS SHOT", color: Theme.text)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                }
+                Spacer()
+                if let toast {
+                    Text(toast).font(.system(size: 12)).foregroundStyle(Theme.text)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Theme.raised, in: Capsule())
+                        .task(id: toast) {
+                            try? await Task.sleep(for: .seconds(2.5))
+                            self.toast = nil
+                        }
+                }
+            }
+            .padding(10)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        // Press and hold: compare with the photo as shot.
+        .onLongPressGesture(minimumDuration: 0.12, maximumDistance: 40, perform: {}, onPressingChanged: { on in
+            guard panel != .crop else { return }
+            showOriginal = on
+            engine.setShowOriginal(on)
+        })
+    }
+
+    // MARK: - Panels
+
+    private var tabs: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 0) {
+            ForEach(Panel.allCases) { p in
+                Button { panel = p } label: {
+                    CapsLabel(text: p.rawValue, color: panel == p ? Theme.text : Theme.secondary, size: 10)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(panel == p ? Theme.accent : Color.clear).frame(height: 1)
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 4)
+        }
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+
+    @ViewBuilder private var panelContent: some View {
+        switch panel {
+        case .profile:
+            VStack(spacing: 6) {
+                LUTStrip(model: tiles,
+                         items: [StripItem(id: LUTStripModel.noneID, title: "NONE")]
+                            + luts.entries.map { StripItem(id: $0.id, title: $0.title.uppercased()) },
+                         selectedID: recipe.profileID ?? LUTStripModel.noneID,
+                         onSelect: { id in recipe.profileID = id == LUTStripModel.noneID ? nil : id },
+                         height: 100)
+                .padding(.top, 12)
+                SliderRow(title: "STRENGTH", value: $recipe.profileStrength, range: 0...1, neutral: 1,
+                          centered: false) { "\(Int(($0 * 100).rounded()))%" }
+                    .disabled(recipe.profileID == nil)
+                    .opacity(recipe.profileID == nil ? 0.35 : 1)
+                Spacer(minLength: 0)
+            }
+        case .light:
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    SliderRow(title: "EXPOSURE", value: $recipe.exposure, range: -4...4, neutral: 0) {
+                        String(format: "%+.2f", $0)
+                    }
+                    bipolar("CONTRAST", $recipe.contrast)
+                    bipolar("HIGHLIGHTS", $recipe.highlights)
+                    bipolar("SHADOWS", $recipe.shadows)
+                    bipolar("WHITES", $recipe.whites)
+                    bipolar("BLACKS", $recipe.blacks)
+                }
+                .padding(.vertical, 6)
+                Spacer(minLength: 0)
+            }
+        case .color:
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    SliderRow(title: "TEMP", value: temperature, range: 2000...10000,
+                              neutral: Double(engine.asShot?.temperature ?? 5500), centered: false) {
+                        "\(Int(($0 / 50).rounded() * 50))K"
+                    }
+                    SliderRow(title: "TINT", value: tint, range: -150...150,
+                              neutral: Double(engine.asShot?.tint ?? 0), centered: false) {
+                        String(format: "%+.0f", $0)
+                    }
+                    bipolar("VIBRANCE", $recipe.vibrance)
+                    bipolar("SATURATION", $recipe.saturation)
+                }
+                .padding(.vertical, 6)
+                Spacer(minLength: 0)
+            }
+        case .curve:
+            curvePanel
+        case .split:
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    SliderRow(title: "SHADOW HUE", value: $recipe.shadowHue, range: 0...360, neutral: 220,
+                              centered: false, hueTrack: true) { "\(Int($0))°" }
+                    SliderRow(title: "SHADOWS", value: $recipe.shadowAmount, range: 0...1, neutral: 0,
+                              centered: false) { "\(Int(($0 * 100).rounded()))" }
+                    SliderRow(title: "HIGHLT HUE", value: $recipe.highlightHue, range: 0...360, neutral: 45,
+                              centered: false, hueTrack: true) { "\(Int($0))°" }
+                    SliderRow(title: "HIGHLIGHTS", value: $recipe.highlightAmount, range: 0...1, neutral: 0,
+                              centered: false) { "\(Int(($0 * 100).rounded()))" }
+                    SliderRow(title: "SPLIT POINT", value: $recipe.splitPoint, range: 0...1, neutral: 0.5) {
+                        "\(Int(($0 * 100).rounded()))"
+                    }
+                }
+                .padding(.vertical, 6)
+                Spacer(minLength: 0)
+            }
+        case .effects:
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    HStack {
+                        CapsLabel(text: "MIST FILTER")
+                        Spacer()
+                        BoxedSegments(options: [false, true], selection: $recipe.mistWhite) { $0 ? "WHITE" : "BLACK" }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 6)
+                    SliderRow(title: "STRENGTH", value: $recipe.mistAmount, range: 0...1, neutral: 0,
+                              centered: false) { "\(Int(($0 * 100).rounded()))" }
+                    SliderRow(title: "GLOW SIZE", value: $recipe.mistSize, range: 0...1, neutral: 0.5) {
+                        "\(Int(($0 * 100).rounded()))"
+                    }
+                }
+                .padding(.vertical, 6)
+                Spacer(minLength: 0)
+            }
+        case .texture:
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    // Zero sits at 20% of the bar: the short left part takes away the camera's own sharpening.
+                    SliderRow(title: "SHARPEN", value: $recipe.sharpness, range: -0.25...1, neutral: 0) {
+                        $0 < 0 ? "−\(Int((-$0 / 0.25 * 100).rounded()))" : "\(Int(($0 * 100).rounded()))"
+                    }
+                    SliderRow(title: "RADIUS", value: $recipe.sharpRadius, range: 0...1, neutral: 0.5) {
+                        String(format: "%.1f", 0.6 + $0 * 2.4)
+                    }
+                    // Noise: automatic for the photo's ISO until moved; double-tap returns to auto.
+                    SliderRow(title: "NOISE", value: nrBinding(\.noiseReduction, auto: engine.autoNoise.luma),
+                              range: 0...1, neutral: engine.autoNoise.luma, centered: false) {
+                        recipe.noiseReduction == nil ? "AUTO" : "\(Int(($0 * 100).rounded()))"
+                    }
+                    SliderRow(title: "COLOR NOISE", value: nrBinding(\.colorNoiseReduction, auto: engine.autoNoise.color),
+                              range: 0...1, neutral: engine.autoNoise.color, centered: false) {
+                        recipe.colorNoiseReduction == nil ? "AUTO" : "\(Int(($0 * 100).rounded()))"
+                    }
+                }
+                .padding(.vertical, 6)
+                Spacer(minLength: 0)
+            }
+        case .crop:
+            cropPanel
+        case .presets:
+            presetsPanel
+        }
+    }
+
+    private func nrBinding(_ key: WritableKeyPath<EditRecipe, Double?>, auto: Double) -> Binding<Double> {
+        Binding(get: { recipe[keyPath: key] ?? auto },
+                set: { v in recipe[keyPath: key] = abs(v - auto) < 0.004 ? nil : v })
+    }
+
+    private static let cropRatios = ["FREE", "ORIGINAL", "1:1", "4:5", "3:2", "16:9"]
+
+    /// Pixel ratio (w/h) of the locked aspect, or nil for free.
+    private var cropRatio: Double? {
+        guard let a = recipe.cropAspect else { return nil }
+        if a == "ORIGINAL" { return engine.imageSize.height > 0 ? Double(engine.imageSize.width / engine.imageSize.height) : nil }
+        let parts = a.split(separator: ":").compactMap { Double($0) }
+        return parts.count == 2 && parts[1] > 0 ? parts[0] / parts[1] : nil
+    }
+
+    /// "4:5" also counts as selected when the frame is rotated to "5:4".
+    private func aspectSelected(_ a: String) -> Bool {
+        let current = recipe.cropAspect ?? "FREE"
+        if current == a { return true }
+        guard a.contains(":") else { return false }
+        let rotated = current.split(separator: ":").reversed().joined(separator: ":")
+        return rotated == a
+    }
+
+    private func setAspect(_ a: String?) {
+        recipe.cropAspect = a
+        guard let ratio = cropRatio else { return }
+        recipe.crop = CropOverlay.centred(ratio: ratio, imageSize: engine.imageSize)
+        if recipe.crop?.isFull == true { recipe.crop = nil }
+    }
+
+    private var cropPanel: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Self.cropRatios, id: \.self) { a in
+                        let selected = aspectSelected(a)
+                        Button { setAspect(a == "FREE" ? nil : a) } label: {
+                            Text(a).font(.system(size: 10, weight: .semibold)).tracking(1)
+                                .foregroundStyle(selected ? Theme.bg : Theme.text)
+                                .padding(.horizontal, 10).frame(height: 30)
+                                .background(selected ? Theme.text : Color.clear, in: RoundedRectangle(cornerRadius: 3))
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Theme.border))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+            HStack(spacing: 20) {
+                Button {
+                    // portrait ⇄ landscape for the locked ratio
+                    guard let a = recipe.cropAspect, a.contains(":") else { return }
+                    setAspect(a.split(separator: ":").reversed().joined(separator: ":"))
+                } label: {
+                    Label("ROTATE FRAME", systemImage: "rectangle.portrait.rotate").font(.system(size: 11, weight: .medium))
+                }
+                .disabled(!(recipe.cropAspect?.contains(":") ?? false) || recipe.cropAspect == "1:1")
+                Spacer()
+                Button { recipe.crop = nil; recipe.cropAspect = nil } label: {
+                    Text("RESET").font(.system(size: 11, weight: .medium)).tracking(1)
+                }
+            }
+            .foregroundStyle(Theme.text)
+            .padding(.horizontal, 18)
+            Text("Drag inside the frame to move it, drag a corner to resize. Crop is for this photo's export only — presets never carry it.")
+                .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, 18)
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 14)
+    }
+
+    private var curveBinding: Binding<[CurvePoint]> {
+        switch curveChannel {
+        case 1: return $recipe.curveR
+        case 2: return $recipe.curveG
+        case 3: return $recipe.curveB
+        default: return $recipe.curveRGB
+        }
+    }
+
+    private var curvePanel: some View {
+        let colors: [Color] = [Theme.text, Color(hex: 0xE5534B), Color(hex: 0x57AB5A), Color(hex: 0x539BF5)]
+        return CurveEditor(points: curveBinding, color: colors[curveChannel])
+            .frame(width: 190, height: 190)
+            .frame(maxWidth: .infinity)                      // the curve sits in the middle of the screen
+            .overlay(alignment: .topLeading) {
+                VStack(spacing: 6) {
+                    ForEach(0..<4, id: \.self) { i in
+                        Button { curveChannel = i } label: {
+                            Text(["RGB", "R", "G", "B"][i])
+                                .font(.system(size: 10, weight: .semibold)).tracking(1)
+                                .foregroundStyle(curveChannel == i ? Theme.bg : colors[i])
+                                .frame(width: 44, height: 30)
+                                .background(curveChannel == i ? colors[i] : Color.clear, in: RoundedRectangle(cornerRadius: 3))
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Theme.border))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button { curveBinding.wrappedValue = CurvePoint.identity } label: {
+                        CapsLabel(text: "RESET", size: 8).frame(width: 44, height: 26)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.leading, 18)
+            }
+            .padding(.top, 12)
+    }
+
+    private func bipolar(_ title: String, _ value: Binding<Double>) -> some View {
+        SliderRow(title: title, value: value, range: -1...1, neutral: 0) { "\(Int(($0 * 100).rounded()))" }
+    }
+
+    private var shotTemp: Double { Double(engine.asShot?.temperature ?? 5500) }
+    private var shotTint: Double { Double(engine.asShot?.tint ?? 0) }
+
+    /// The sliders show the effective WB (own setting + any preset bias).
+    private var temperature: Binding<Double> {
+        Binding(get: { recipe.effectiveWB(asShotTemp: shotTemp, asShotTint: shotTint).temp },
+                set: { v in
+                    if abs(v - shotTemp) < 1 { recipe.temperature = nil; recipe.tempShift = 0; return }
+                    recipe.temperature = 1_000_000 / max(1_000_000 / v - recipe.tempShift, 40)
+                })
+    }
+
+    private var tint: Binding<Double> {
+        Binding(get: { recipe.effectiveWB(asShotTemp: shotTemp, asShotTint: shotTint).tint },
+                set: { v in
+                    if abs(v - shotTint) < 0.05 { recipe.tint = nil; recipe.tintShift = 0; return }
+                    recipe.tint = v - recipe.tintShift
+                })
+    }
+
+    private var presetsPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                presetRow(title: "SAVE PRESET…", accent: true) {
+                    if basedOnPreset != nil { askUpdateOrNew = true } else { presetName = ""; askPresetName = true }
+                }
+                ForEach(edits.presets) { p in
+                    presetRow(title: p.name.uppercased(),
+                              subtitle: profileTitle(p.recipe.profileID)
+                                + " · " + p.groups.filter { $0 != .profile }.map(\.label).joined(separator: ", ")) {
+                        recipe = recipe.applying(p)
+                        basedOn = p.id
+                    }
+                    .contextMenu {
+                        Button("Delete preset", role: .destructive) { edits.deletePreset(p.id) }
+                    }
+                }
+                presetRow(title: "RESET ALL", subtitle: "Back to the photo as shot") {
+                    recipe = EditRecipe()
+                }
+            }
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func presetRow(title: String, subtitle: String? = nil, accent: Bool = false,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 12, weight: .medium)).tracking(0.8)
+                        .foregroundStyle(accent ? Theme.accent : Theme.text)
+                    if let subtitle { CapsLabel(text: subtitle.uppercased()) }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func profileTitle(_ id: String?) -> String {
+        guard let id else { return "No profile" }
+        return luts.entries.first { $0.id == id }?.title ?? "Missing profile"
+    }
+
+    // MARK: - Work
+
+    private func setTiles(_ on: Bool) {
+        if on {
+            let model = tiles
+            engine.tileSink = { [weak model] frame in model?.push(frame) }
+        } else {
+            engine.tileSink = nil
+        }
+    }
+
+    private func load() {
+        setTiles(panel == .profile)
+        engine.load(asset: asset) {
+            recipe = edits.recipe(for: asset.localIdentifier) ?? EditRecipe()
+            if let name = recipe.lookName { basedOn = edits.presets.first { $0.name == name }?.id }
+            loaded = true
+            updateTileGrades()
+            render()
+        }
+    }
+
+    private var basedOnPreset: EditPreset? {
+        basedOn.flatMap { id in edits.presets.first { $0.id == id } }
+    }
+
+    private func grade(_ r: EditRecipe) -> Grade? {
+        guard let id = r.profileID, let entry = luts.entries.first(where: { $0.id == id }),
+              let g = luts.grade(for: entry) else { return nil }
+        return Grade(lutID: g.lutID, lut: g.lut, space: g.space, intensity: Float(r.profileStrength))
+    }
+
+    @State private var tilesStrength: Double = -1
+    @State private var curveChannel = 0
+
+    private func updateTileGrades() {
+        tilesStrength = recipe.profileStrength
+        var list: [(id: String, grade: Grade?)] = [(LUTStripModel.noneID, nil)]
+        for e in luts.entries {
+            if let g = luts.grade(for: e) {
+                list.append((e.id, Grade(lutID: g.lutID, lut: g.lut, space: g.space,
+                                         intensity: Float(recipe.profileStrength))))
+            }
+        }
+        tiles.setGrades(list)
+    }
+
+    private func render() {
+        engine.render(recipe, grade: grade(recipe))
+    }
+
+    private func export(_ format: EditPipeline.Format) {
+        guard let dng = engine.dng, let shot = engine.asShot else { return }
+        exporting = true
+        let r = recipe, g = grade(recipe)
+        Task.detached(priority: .userInitiated) {
+            let data = EditPipeline.export(dng: dng, recipe: r, grade: g, asShot: shot, format: format)
+            var message = "Couldn't export"
+            if let data {
+                do {
+                    try await PhotoSaver.saveExport(data)
+                    message = "Exported \(format.rawValue) to Photos"
+                } catch {
+                    message = error.localizedDescription
+                }
+            }
+            await MainActor.run {
+                exporting = false
+                toast = message
+            }
+        }
+    }
+}
+
+/// Label · slider · value on one line. Drag anywhere on the line (moves relative to where you start);
+/// double-tap the line or the dot to reset.
+struct SliderRow: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let neutral: Double
+    var centered = true
+    var hueTrack = false
+    let format: (Double) -> String
+    @State private var dragStart: Double?
+
+    init(title: String, value: Binding<Double>, range: ClosedRange<Double>, neutral: Double,
+         centered: Bool = true, hueTrack: Bool = false, format: @escaping (Double) -> String) {
+        self.title = title
+        self._value = value
+        self.range = range
+        self.neutral = neutral
+        self.centered = centered
+        self.hueTrack = hueTrack
+        self.format = format
+    }
+
+    private var changed: Bool { abs(value - neutral) > 0.0001 }
+    private var t: Double { ((value - range.lowerBound) / (range.upperBound - range.lowerBound)).clamped(to: 0...1) }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            CapsLabel(text: title, color: changed ? Theme.text : Theme.secondary)
+                .frame(width: 78, alignment: .leading)
+            GeometryReader { geo in
+                let w = max(geo.size.width, 1)
+                let x = CGFloat(t) * w
+                // The neutral mark sits where the neutral value is (the middle for ±, 20% for Sharpen).
+                let tn = CGFloat(((neutral - range.lowerBound) / (range.upperBound - range.lowerBound)).clamped(to: 0...1))
+                let origin: CGFloat = centered ? tn * w : 0
+                ZStack(alignment: .leading) {
+                    if hueTrack {
+                        LinearGradient(colors: stride(from: 0.0, through: 1.0, by: 1.0 / 6).map {
+                            Color(hue: $0, saturation: 0.75, brightness: 0.9)
+                        }, startPoint: .leading, endPoint: .trailing)
+                        .frame(height: 3)
+                        .clipShape(Capsule())
+                    }
+                    Rectangle().fill(Theme.line).frame(height: 1)
+                    if centered {
+                        Rectangle().fill(Color(hex: 0x4A4A4A)).frame(width: 1, height: 7).offset(x: tn * w)
+                    }
+                    Rectangle().fill(changed ? Theme.text : Theme.muted)
+                        .frame(width: abs(x - origin), height: 1).offset(x: min(x, origin))
+                    Circle().fill(changed ? Theme.text : Theme.muted).frame(width: 11, height: 11).offset(x: x - 5.5)
+                }
+                .frame(width: w, height: 34)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .onChanged { g in
+                        if dragStart == nil { dragStart = t }
+                        let nt = ((dragStart ?? t) + Double(g.translation.width / w)).clamped(to: 0...1)
+                        value = range.lowerBound + nt * (range.upperBound - range.lowerBound)
+                    }
+                    .onEnded { _ in dragStart = nil })
+            }
+            .frame(height: 34)
+            Text(format(value))
+                .font(.system(size: 12, weight: .light).monospacedDigit())
+                .foregroundStyle(changed ? Theme.accent : Theme.muted)
+                .frame(width: 46, alignment: .trailing)
+        }
+        .padding(.horizontal, 18)
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture(count: 2).onEnded { value = neutral })
+    }
+}

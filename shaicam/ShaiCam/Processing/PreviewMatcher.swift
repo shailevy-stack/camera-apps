@@ -1,0 +1,227 @@
+import Foundation
+import CoreImage
+import CoreImage.CIFilterBuiltins
+
+/// Learns how ShaiCam's RAW develop differs from Apple's live video and turns that into
+/// a smooth LUT for the viewfinder, so the live view shows the RAW look.
+///
+/// It compares the *distribution* of tones in each channel (not pixel against pixel), so the
+/// slightly different framing of the live frame and the photo doesn't matter:
+/// - per channel, the live frame's tone quantiles are matched to the developed RAW's → three smooth curves
+///   (this carries brightness, contrast, black level and colour balance);
+/// - one saturation factor from the average colourfulness of both.
+/// Quantiles from each shot are averaged, with older shots fading out.
+final class PreviewMatcher {
+    static let quantiles = 33
+    private static let decay: Float = 0.85
+    private static let version = "v8"
+
+    let key: String
+    private(set) var shots: Int
+    private var preview: [Float]   // 3 × quantiles, running weighted average
+    private var target: [Float]
+    private var saturation: Float = 1
+    private var weight: Float = 0
+    private let url: URL
+
+    init(key: String) {
+        self.key = key
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("PreviewMatch", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        url = dir.appendingPathComponent("\(key)-\(Self.version).bin")
+        preview = [Float](repeating: 0, count: 3 * Self.quantiles)
+        target = preview
+        shots = 0
+        load()
+    }
+
+    /// `previewPixels` and `targetPixels`: RGBA Float32, sRGB-encoded. Sizes may differ.
+    func add(preview previewPixels: [Float], target targetPixels: [Float]) {
+        guard let qp = Self.channelQuantiles(previewPixels), let qt = Self.channelQuantiles(targetPixels) else { return }
+        // Colourfulness: mean (max − min) of each image, after mapping the preview through the new curves.
+        let satP = Self.meanChroma(previewPixels, curves: (qp, qt))
+        let satT = Self.meanChroma(targetPixels, curves: nil)
+        let shotSat = satP > 0.01 ? min(max(satT / satP, 0.6), 1.5) : 1
+
+        let w = weight * Self.decay
+        let total = w + 1
+        for i in 0..<preview.count {
+            preview[i] = (preview[i] * w + qp[i]) / total
+            target[i] = (target[i] * w + qt[i]) / total
+        }
+        saturation = (saturation * w + shotSat) / total
+        weight = total
+        shots += 1
+        save()
+    }
+
+    func reset() {
+        for i in 0..<preview.count { preview[i] = 0; target[i] = 0 }
+        saturation = 1
+        weight = 0
+        shots = 0
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// nil until there is something to correct.
+    func makeLUT(size: Int = 33) -> CubeLUT? {
+        guard shots > 0 else { return nil }
+        // Few shots → apply partially, so early guesses don't overshoot.
+        let strength = min(Float(shots) / 4, 1)
+        var cube = [Float](repeating: 1, count: size * size * size * 4)
+        let last = Float(size - 1)
+        for b in 0..<size { for g in 0..<size { for r in 0..<size {
+            let input: [Float] = [Float(r) / last, Float(g) / last, Float(b) / last]
+            var out = [Self.curve(input[0], channel: 0, preview, target),
+                       Self.curve(input[1], channel: 1, preview, target),
+                       Self.curve(input[2], channel: 2, preview, target)]
+            let luma = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+            for c in 0..<3 { out[c] = luma + (out[c] - luma) * saturation }
+            let node = ((b * size + g) * size + r) * 4
+            for c in 0..<3 {
+                let v = input[c] + strength * (out[c] - input[c])
+                cube[node + c] = min(max(v, 0), 1)
+            }
+        }}}
+        let data = cube.withUnsafeBufferPointer { Data(buffer: $0) }
+        return CubeLUT(title: "Preview match", size: size, data: data)
+    }
+
+    // MARK: - Maths
+
+    /// Piecewise-linear, monotone map from preview quantiles to target quantiles.
+    private static func curve(_ x: Float, channel c: Int, _ p: [Float], _ t: [Float]) -> Float {
+        let n = quantiles, o = c * n
+        // Extend the ends towards (0,0) and (1,1) so extreme tones stay sane.
+        if x <= p[o] { return p[o] > 0.001 ? x * (t[o] / p[o]) : t[o] }
+        if x >= p[o + n - 1] {
+            let span = 1 - p[o + n - 1]
+            return span > 0.001 ? t[o + n - 1] + (x - p[o + n - 1]) * ((1 - t[o + n - 1]) / span) : t[o + n - 1]
+        }
+        var lo = 0
+        while lo < n - 2 && p[o + lo + 1] < x { lo += 1 }
+        let x0 = p[o + lo], x1 = p[o + lo + 1]
+        let f = x1 - x0 > 1e-5 ? (x - x0) / (x1 - x0) : 0
+        return t[o + lo] + f * (t[o + lo + 1] - t[o + lo])
+    }
+
+    /// 33 quantiles per channel (2 % … 98 %), strictly increasing.
+    private static func channelQuantiles(_ px: [Float]) -> [Float]? {
+        let count = px.count / 4
+        guard count > 32 else { return nil }
+        var result = [Float](repeating: 0, count: 3 * quantiles)
+        for c in 0..<3 {
+            var values = [Float](repeating: 0, count: count)
+            for i in 0..<count { values[i] = min(max(px[i * 4 + c], 0), 1) }
+            values.sort()
+            var prev: Float = -1
+            for k in 0..<quantiles {
+                let q = 0.02 + 0.96 * Float(k) / Float(quantiles - 1)
+                var v = values[min(count - 1, Int(q * Float(count - 1)))]
+                if v <= prev { v = prev + 1e-4 }
+                result[c * quantiles + k] = v
+                prev = v
+            }
+        }
+        return result
+    }
+
+    private static func meanChroma(_ px: [Float], curves: ([Float], [Float])?) -> Float {
+        let count = px.count / 4
+        guard count > 0 else { return 0 }
+        var sum: Float = 0
+        for i in 0..<count {
+            var r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2]
+            if let cv = curves {
+                r = curve(r, channel: 0, cv.0, cv.1); g = curve(g, channel: 1, cv.0, cv.1); b = curve(b, channel: 2, cv.0, cv.1)
+            }
+            sum += max(r, g, b) - min(r, g, b)
+        }
+        return sum / Float(count)
+    }
+
+    // MARK: - Storage
+
+    private func save() {
+        var floats = preview + target + [saturation, weight, Float(shots)]
+        let blob = floats.withUnsafeMutableBufferPointer { Data(buffer: $0) }
+        try? blob.write(to: url, options: .atomic)
+    }
+
+    private func load() {
+        let n = preview.count
+        guard let blob = try? Data(contentsOf: url), blob.count == (2 * n + 3) * 4 else { return }
+        let floats = blob.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        preview = Array(floats[0..<n])
+        target = Array(floats[n..<(2 * n)])
+        saturation = floats[2 * n]
+        weight = floats[2 * n + 1]
+        shots = Int(floats[2 * n + 2])
+    }
+}
+
+/// Renders an image to a small RGBA Float32 sample (sRGB-encoded) for matching.
+enum MatchSampler {
+    static let shortSide = 48, longSide = 64
+    private static let context = CIContext(options: [.cacheIntermediates: false])
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    static func sample(_ image: CIImage) -> [Float]? {
+        let e = image.extent
+        guard e.width > 0, e.height > 0 else { return nil }
+        let portrait = e.height >= e.width
+        let w = portrait ? shortSide : longSide, h = portrait ? longSide : shortSide
+        let f = CIFilter.lanczosScaleTransform()
+        f.inputImage = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        f.scale = Float(CGFloat(h) / e.height)
+        f.aspectRatio = Float((CGFloat(w) / e.width) / (CGFloat(h) / e.height))
+        guard let small = f.outputImage else { return nil }
+        var buf = [Float](repeating: 0, count: w * h * 4)
+        context.render(small, toBitmap: &buf, rowBytes: w * 16,
+                       bounds: CGRect(x: 0, y: 0, width: w, height: h), format: .RGBAf, colorSpace: srgb)
+        return buf
+    }
+
+    /// Median luma of a sample (sRGB-encoded values).
+    static func midtone(_ buf: [Float]) -> Float? {
+        var l: [Float] = []
+        l.reserveCapacity(buf.count / 4)
+        var i = 0
+        while i + 2 < buf.count {
+            l.append(0.2126 * buf[i] + 0.7152 * buf[i + 1] + 0.0722 * buf[i + 2])
+            i += 4
+        }
+        guard !l.isEmpty else { return nil }
+        l.sort()
+        return l[l.count / 2]
+    }
+}
+
+/// Small PNG dumps of each shot's live frame / matched live view / developed RAW (Documents/Debug),
+/// so the matching can be checked off-device.
+enum MatchDebug {
+    private static let context = CIContext(options: [.cacheIntermediates: false])
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    static var folder: URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Debug", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func write(_ image: CIImage?, name: String) {
+        guard let image else { return }
+        let e = image.extent
+        guard e.width > 0 else { return }
+        let s = 512 / max(e.width, e.height)
+        let small = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            .transformed(by: CGAffineTransform(scaleX: s, y: s))
+        try? context.writePNGRepresentation(of: small, to: folder.appendingPathComponent(name + ".png"),
+                                            format: .RGBA8, colorSpace: srgb)
+    }
+
+    static func writeText(_ text: String, name: String) {
+        try? text.write(to: folder.appendingPathComponent(name + ".txt"), atomically: true, encoding: .utf8)
+    }
+}

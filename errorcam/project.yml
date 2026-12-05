@@ -1,0 +1,40 @@
+name: errorcam
+options:
+  bundleIdPrefix: ws.shai
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+targets:
+  errorcam:
+    type: application
+    platform: iOS
+    sources:
+      - path: errorcam
+        excludes: ["Resources/**"]
+      - path: errorcam/Resources/LUTs
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ws.shai.errorcam
+        PRODUCT_NAME: errorcam
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+    info:
+      path: errorcam/Info.plist
+      properties:
+        CFBundleDisplayName: errorcam
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: errorcam needs the camera to take photos.
+        NSPhotoLibraryUsageDescription: errorcam shows, favorites and saves your photos.
+        NSPhotoLibraryAddUsageDescription: errorcam saves its RAW frames and developed photos to Photos.

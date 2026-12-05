@@ -1,0 +1,24 @@
+# Pushing a change inside errorcam/ builds errorcam and sends it to TestFlight.
+# Also runs from the Actions tab ("Run workflow"); untick "upload" for a compile check only.
+name: errorcam → TestFlight
+on:
+  push:
+    branches: [main]
+    paths: ['errorcam/**', '!errorcam/**/*.md', '!errorcam/*.command']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to TestFlight
+        type: boolean
+        default: true
+concurrency:
+  group: errorcam
+  cancel-in-progress: true
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      folder: errorcam
+      project: errorcam
+      upload: ${{ github.event_name == 'push' || inputs.upload }}
+    secrets: inherit

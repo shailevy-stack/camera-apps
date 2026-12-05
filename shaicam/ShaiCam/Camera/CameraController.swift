@@ -1,0 +1,882 @@
+import AVFoundation
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import UIKit
+
+/// Owns the capture session, manual controls, live LUT preview and RAW capture.
+/// @Published properties are only touched on the main thread; everything that
+/// talks to AVCaptureDevice runs on `sessionQueue`.
+final class CameraController: NSObject, ObservableObject {
+
+    // MARK: - Published UI state (main thread)
+
+    @Published private(set) var lenses: [Lens] = []
+    @Published private(set) var currentLensID: String?
+    @Published private(set) var isoRange: ClosedRange<Float> = 25...6400
+    @Published private(set) var shutterRange: ClosedRange<Double> = (1.0 / 8000)...1
+    @Published private(set) var evRange: ClosedRange<Float> = -3...3
+
+    @Published private(set) var isoAuto = true
+    @Published private(set) var shutterAuto = true
+    @Published private(set) var wbAuto = true
+    @Published private(set) var focusAuto = true
+    @Published private(set) var iso: Float = 100
+    @Published private(set) var shutter: Double = 1.0 / 125
+    @Published private(set) var temperature: Float = 5500
+    @Published private(set) var lensPosition: Float = 0.5
+    @Published private(set) var evBias: Float = 0
+    /// Metered exposure vs. target, in stops (+ = brighter than target).
+    @Published private(set) var meterOffset: Float = 0
+
+    /// ProRAW is the default; existing installs are moved back to it once.
+    private static func initialRawMode() -> RawMode {
+        let d = UserDefaults.standard
+        if !d.bool(forKey: "rawModeResetV2") {
+            d.set(true, forKey: "rawModeResetV2")
+            d.set(RawMode.proRAW.rawValue, forKey: "rawMode")
+        }
+        return RawMode(rawValue: d.string(forKey: "rawMode") ?? "") ?? .proRAW
+    }
+    @Published var rawMode: RawMode = CameraController.initialRawMode() {
+        didSet {
+            UserDefaults.standard.set(rawMode.rawValue, forKey: "rawMode")
+            reconfigureRaw()
+            refreshMatch()
+        }
+    }
+    @Published var saveMode: SaveMode = SaveMode(rawValue: UserDefaults.standard.string(forKey: "saveMode") ?? "") ?? .rawPlusGraded {
+        didSet {
+            UserDefaults.standard.set(saveMode.rawValue, forKey: "saveMode")
+        }
+    }
+    /// One develop: Apple's own RAW rendering (what Lightroom shows for a ProRAW DNG by default).
+    /// Contrast / flatness will become a setup control.
+    @Published var baseLook: BaseLook = .natural
+    /// Shots the current preview match has learned from.
+    @Published private(set) var matchShots = 0
+
+    @Published var heicSize: HeicSize = HeicSize(rawValue: UserDefaults.standard.string(forKey: "heicSize") ?? "") ?? .mp24 {
+        didSet { UserDefaults.standard.set(heicSize.rawValue, forKey: "heicSize") }
+    }
+    @Published private(set) var isFront = false
+    /// True while the lens is still hunting after a tap or a scene change.
+    @Published private(set) var isFocusing = false
+
+    @Published private(set) var proRAWSupported = true
+    @Published private(set) var processingCount = 0
+    @Published private(set) var lastThumbnail: UIImage?
+    @Published private(set) var shutterBlink = false
+    @Published var errorMessage: String?
+    /// Luminance histogram of the graded preview, 0...1 per bin.
+    @Published private(set) var histogram: [Float] = []
+
+    let renderer = PreviewRenderer()
+
+    // videoQueue only: histogram sampling
+    private var frameCount = 0
+    private let histogramFilter = CIFilter.areaHistogram()
+    private let histogramContext = CIContext(options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
+
+    // MARK: - Session internals (sessionQueue)
+
+    private struct ManualState: Equatable {
+        var isoAuto = true, shutterAuto = true, wbAuto = true, focusAuto = true
+        var iso: Float = 100
+        var shutter: Double = 1.0 / 125
+        var temperature: Float = 5500
+        var lensPosition: Float = 0.5
+        var evBias: Float = 0
+    }
+
+    private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "shaicam.session")
+    private let videoQueue = DispatchQueue(label: "shaicam.video", qos: .userInteractive)
+    private let developQueue = DispatchQueue(label: "shaicam.develop", qos: .userInitiated)
+    private let photoOutput = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+
+    private var configured = false
+    private var devices: [String: AVCaptureDevice] = [:]
+    private var frontDevice: AVCaptureDevice?
+    private var lensTable: [String: Lens] = [:]
+    private var currentZoom: CGFloat = 1
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
+    private var portraitAngle: [String: CGFloat] = [:]
+    private var deviceIsPortrait = true
+    private var device: AVCaptureDevice?
+    private var input: AVCaptureDeviceInput?
+    private var manual = ManualState()
+    private var sessionRawMode: RawMode = .proRAW
+    private var inFlight: [Int64: PhotoCaptureProcessor] = [:]
+
+    // videoQueue only
+    private var lookRecipe = EditRecipe()
+    private var lookApplier: LUTApplier?
+    private var matchApplier: LUTApplier?
+    /// videoQueue: receives small matched frames while the LUT strip is open.
+    private var stripSink: ((CIImage) -> Void)?
+    func setLUTStripSink(_ sink: ((CIImage) -> Void)?) { videoQueue.async { self.stripSink = sink } }
+    private var lastFrame: CIImage?
+    private var previewCrop: CGFloat = 1
+
+    // matchQueue only
+    private let matchQueue = DispatchQueue(label: "shaicam.match", qos: .utility)
+    private var matchers: [String: PreviewMatcher] = [:]
+
+    /// main: crop factor of the selected lens (2 for 48 mm).
+    private var currentZoomForUI: CGFloat {
+        guard !isFront, let id = currentLensID else { return 1 }
+        return lenses.first(where: { $0.id == id })?.zoom ?? 1
+    }
+
+    // main only
+    private var lastBackLensID: String?
+    private var grade: Grade?
+    private var look = EditRecipe()
+    /// Called (main thread) with a new photo's identifier and the look it was shot with, when a RAW was saved.
+    var onRawSaved: ((String, EditRecipe, Data?) -> Void)?
+    private var captureAngle: CGFloat = 90
+    private var pollTimer: Timer?
+
+    /// Longest shutter the semi-auto loop will choose on its own (keeps the preview usable).
+    private let autoShutterLimit: Double = 1.0 / 8
+
+    override init() {
+        super.init()
+        sessionRawMode = rawMode
+        refreshMatch()
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        NotificationCenter.default.addObserver(self, selector: #selector(orientationChanged),
+                                               name: UIDevice.orientationDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(subjectAreaChanged),
+                                               name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
+    }
+
+    // MARK: - Start
+
+    func start() async {
+        guard await AVCaptureDevice.requestAccess(for: .video) else {
+            await MainActor.run { self.errorMessage = "Camera access denied. Allow it in Settings › ShaiCam." }
+            return
+        }
+        sessionQueue.async { [self] in
+            if !configured { configureSession() }
+            if !session.isRunning { session.startRunning() }
+            DispatchQueue.main.async { self.startPolling() }
+        }
+    }
+
+    /// Stop the camera while the gallery / editor is open: frees the GPU and saves battery.
+    func pause() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        sessionQueue.async { [self] in
+            if session.isRunning { session.stopRunning() }
+        }
+    }
+
+    private func configureSession() {
+        session.beginConfiguration()
+        session.sessionPreset = .photo
+
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
+            mediaType: .video, position: .back)
+        let found = discovery.devices
+        guard let wide = found.first(where: { $0.deviceType == .builtInWideAngleCamera }) ?? found.first else {
+            session.commitConfiguration()
+            DispatchQueue.main.async { self.errorMessage = CamError.noCamera.localizedDescription }
+            return
+        }
+        devices = Dictionary(uniqueKeysWithValues: found.map { ($0.uniqueID, $0) })
+        frontDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+
+        attach(wide)
+        setupRotation(for: wide)
+
+        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
+        if session.canAddOutput(videoOutput) {
+            videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            videoOutput.alwaysDiscardsLateVideoFrames = true
+            videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
+            session.addOutput(videoOutput)
+        }
+        configurePhotoOutput()
+        configureVideoConnection()
+        session.commitConfiguration()
+        configured = true
+
+        // Lens row in 35 mm equivalents: 13 · 24 · 48 (2× crop of the main camera) · 100 · 200 (2× crop of the tele).
+        let wideFOV = Double(wide.activeFormat.videoFieldOfView)
+        var lensList: [Lens] = []
+        for d in found {
+            let fov = Double(d.activeFormat.videoFieldOfView)
+            let rel = tan(wideFOV * .pi / 360) / tan(fov * .pi / 360)
+            let focal: Int
+            switch d.deviceType {
+            case .builtInUltraWideCamera: focal = 13
+            case .builtInWideAngleCamera: focal = 24
+            default: focal = Int((24 * rel / 5).rounded() * 5)      // tele → 100
+            }
+            lensList.append(Lens(id: "\(d.uniqueID)@1", deviceID: d.uniqueID, zoom: 1, focal: focal))
+            if d.deviceType == .builtInWideAngleCamera, d.activeFormat.videoMaxZoomFactor >= 2 {
+                lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: 48))
+            }
+            // 200 mm: the centre 12 MP of the 48 MP telephoto (what the Camera app calls 8×).
+            if d.deviceType == .builtInTelephotoCamera, d.activeFormat.videoMaxZoomFactor >= 2 {
+                lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: focal * 2))
+            }
+        }
+        lensList.sort { $0.focal < $1.focal }
+        lensTable = Dictionary(uniqueKeysWithValues: lensList.map { ($0.id, $0) })
+        let startID = "\(wide.uniqueID)@1"
+
+        publishDeviceRanges()
+        DispatchQueue.main.async {
+            self.lenses = lensList
+            self.currentLensID = startID
+            self.lastBackLensID = startID
+        }
+        applyManual(force: true)
+    }
+
+    private func attach(_ newDevice: AVCaptureDevice) {
+        if let input { session.removeInput(input) }
+        do {
+            let newInput = try AVCaptureDeviceInput(device: newDevice)
+            if session.canAddInput(newInput) {
+                session.addInput(newInput)
+                input = newInput
+                device = newDevice
+            }
+        } catch {
+            DispatchQueue.main.async { self.errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func configurePhotoOutput() {
+        photoOutput.maxPhotoQualityPrioritization = .balanced
+        let pro = photoOutput.isAppleProRAWSupported
+        photoOutput.isAppleProRAWEnabled = pro && sessionRawMode == .proRAW
+        if let d = device,
+           let best = d.activeFormat.supportedMaxPhotoDimensions.max(by: {
+               Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
+           }) {
+            photoOutput.maxPhotoDimensions = best   // 48 MP where available
+        }
+        DispatchQueue.main.async { self.proRAWSupported = pro }
+    }
+
+    private func configureVideoConnection() {
+        guard let c = videoOutput.connection(with: .video) else { return }
+        // Portrait angle as the rotation coordinator reports it for THIS camera
+        // (the 17 Pro's selfie sensor is mounted differently from the back cameras).
+        let angle = device.flatMap { portraitAngle[$0.uniqueID] } ?? 90
+        if c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
+        if c.isVideoMirroringSupported {
+            c.automaticallyAdjustsVideoMirroring = false
+            c.isVideoMirrored = device?.position == .front                   // selfie preview mirrors
+        }
+    }
+
+    private func publishDeviceRanges() {
+        guard let d = device else { return }
+        let fmt = d.activeFormat
+        let iso = fmt.minISO...max(fmt.maxISO, fmt.minISO + 1)
+        let minDur = fmt.minExposureDuration.seconds
+        let maxDur = max(min(fmt.maxExposureDuration.seconds, 1.0), minDur * 2)
+        let ev = d.minExposureTargetBias...d.maxExposureTargetBias
+        DispatchQueue.main.async {
+            self.isoRange = iso
+            self.shutterRange = minDur...maxDur
+            self.evRange = max(ev.lowerBound, -3)...min(ev.upperBound, 3)
+        }
+    }
+
+    private func reconfigureRaw() {
+        let mode = rawMode
+        sessionQueue.async { [self] in
+            sessionRawMode = mode
+            guard configured else { return }
+            session.beginConfiguration()
+            configurePhotoOutput()
+            session.commitConfiguration()
+        }
+    }
+
+    // MARK: - Rotation
+
+    /// sessionQueue
+    private func setupRotation(for d: AVCaptureDevice) {
+        rotationObservation = nil
+        let rc = AVCaptureDevice.RotationCoordinator(device: d, previewLayer: nil)
+        rotationCoordinator = rc
+        let id = d.uniqueID
+        rotationObservation = rc.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.initial, .new]) { [weak self] rc, _ in
+            let angle = rc.videoRotationAngleForHorizonLevelCapture
+            self?.sessionQueue.async { self?.rotationUpdated(angle, deviceID: id) }
+        }
+    }
+
+    /// sessionQueue: each camera's upright angle, as the rotation coordinator reports it while the phone
+    /// is upright. It's a property of how that sensor is mounted (the 17 Pro's selfie sensor differs from
+    /// the back cameras), so it's learned once per camera and then kept — later reports while the phone
+    /// is being turned sideways can never flip the (portrait-locked) viewfinder.
+    private func rotationUpdated(_ angle: CGFloat, deviceID: String) {
+        guard device?.uniqueID == deviceID, deviceIsPortrait, portraitAngle[deviceID] == nil else { return }
+        portraitAngle[deviceID] = angle
+        configureVideoConnection()
+    }
+
+    // MARK: - Lenses
+
+    func selectLens(_ id: String) {
+        guard id != currentLensID || isFront else { return }
+        currentLensID = id
+        lastBackLensID = id
+        if isFront { isFront = false; refreshMatch() }
+        sessionQueue.async { [self] in
+            guard let lens = lensTable[id], let d = devices[lens.deviceID] else { return }
+            switchTo(d, zoom: lens.zoom)
+        }
+    }
+
+    /// Flip between the selfie camera and the last back lens.
+    func toggleFront() {
+        if isFront {
+            if let id = lastBackLensID { selectLens(id) }
+            return
+        }
+        isFront = true
+        refreshMatch()
+        sessionQueue.async { [self] in
+            guard let d = frontDevice else {
+                DispatchQueue.main.async { self.isFront = false; self.errorMessage = "No front camera found." }
+                return
+            }
+            switchTo(d, zoom: 1)
+        }
+    }
+
+    /// sessionQueue: swap the camera (if needed) and set its crop.
+    private func switchTo(_ d: AVCaptureDevice, zoom: CGFloat) {
+        if d.uniqueID != device?.uniqueID {
+            session.beginConfiguration()
+            attach(d)
+            setupRotation(for: d)
+            configurePhotoOutput()
+            configureVideoConnection()
+            session.commitConfiguration()
+            publishDeviceRanges()
+            applyManual(force: true)
+        }
+        // The crop (48 mm) is done by ShaiCam itself, on the preview and on the developed RAW,
+        // so the DNG always keeps the full sensor and the result is predictable.
+        currentZoom = zoom
+        videoQueue.async { self.previewCrop = zoom }
+    }
+
+    // MARK: - Manual controls (called from UI)
+
+    func isAuto(_ p: Param) -> Bool {
+        switch p {
+        case .iso: isoAuto
+        case .shutter: shutterAuto
+        case .wb: wbAuto
+        case .focus: focusAuto
+        case .ev: evBias == 0
+        }
+    }
+
+    func setAuto(_ p: Param) {
+        switch p {
+        case .iso: isoAuto = true
+        case .shutter: shutterAuto = true
+        case .wb: wbAuto = true
+        case .focus: focusAuto = true
+        case .ev: evBias = 0
+        }
+        pushState()
+    }
+
+    func setManual(_ p: Param, value: Double) {
+        switch p {
+        case .iso: iso = Float(value).clamped(to: isoRange); isoAuto = false
+        case .shutter: shutter = value.clamped(to: shutterRange); shutterAuto = false
+        case .wb: temperature = Float(value).clamped(to: 2000...10000); wbAuto = false
+        case .focus: lensPosition = Float(value).clamped(to: 0...1); focusAuto = false
+        case .ev: evBias = Float(value).clamped(to: evRange)
+        }
+        pushState()
+    }
+
+    /// One click = 1/3 stop (ISO, shutter, EV), 100 K (WB), 0.01 (focus).
+    func step(_ p: Param, _ direction: Int) {
+        let third = pow(2.0, Double(direction) / 3)
+        switch p {
+        case .iso: setManual(.iso, value: Double(iso) * third)
+        case .shutter: setManual(.shutter, value: shutter * third)
+        case .wb: setManual(.wb, value: Double(temperature) + Double(direction) * 100)
+        case .focus: setManual(.focus, value: Double(lensPosition) + Double(direction) * 0.01)
+        case .ev: setManual(.ev, value: Double(evBias) + Double(direction) / 3)
+        }
+    }
+
+    /// 0...1 slider position (log scale for ISO and shutter).
+    func normalized(_ p: Param) -> Double {
+        switch p {
+        case .iso:
+            let lo = Double(isoRange.lowerBound), hi = Double(isoRange.upperBound)
+            return (log(Double(iso) / lo) / log(hi / lo)).clamped(to: 0...1)
+        case .shutter:
+            let lo = shutterRange.lowerBound, hi = shutterRange.upperBound
+            return (log(shutter / lo) / log(hi / lo)).clamped(to: 0...1)
+        case .wb: return (Double(temperature) - 2000) / 8000
+        case .focus: return Double(lensPosition)
+        case .ev:
+            let lo = Double(evRange.lowerBound), hi = Double(evRange.upperBound)
+            return (Double(evBias) - lo) / (hi - lo)
+        }
+    }
+
+    func setNormalized(_ p: Param, _ t: Double) {
+        switch p {
+        case .iso:
+            let lo = Double(isoRange.lowerBound), hi = Double(isoRange.upperBound)
+            setManual(.iso, value: lo * pow(hi / lo, t))
+        case .shutter:
+            let lo = shutterRange.lowerBound, hi = shutterRange.upperBound
+            setManual(.shutter, value: lo * pow(hi / lo, t))
+        case .wb: setManual(.wb, value: 2000 + t * 8000)
+        case .focus: setManual(.focus, value: t)
+        case .ev:
+            let lo = Double(evRange.lowerBound), hi = Double(evRange.upperBound)
+            let raw = lo + t * (hi - lo)
+            setManual(.ev, value: (raw * 3).rounded() / 3)   // snap to 1/3 stops
+        }
+    }
+
+    func valueLabel(_ p: Param) -> String {
+        switch p {
+        case .iso: return "\(Int(iso.rounded()))"
+        case .shutter: return Self.shutterText(shutter)
+        case .wb: return "\(Int((temperature / 50).rounded()) * 50)K"
+        case .focus: return focusAuto ? "AF" : String(format: "%.2f", lensPosition)
+        case .ev: return String(format: "%+.1f", evBias)
+        }
+    }
+
+    static func shutterText(_ s: Double) -> String {
+        if s >= 0.25 { return String(format: "%.1f\"", s) }
+        return "1/\(Int((1 / s).rounded()))"
+    }
+
+    private func pushState() {
+        let m = ManualState(isoAuto: isoAuto, shutterAuto: shutterAuto, wbAuto: wbAuto, focusAuto: focusAuto,
+                            iso: iso, shutter: shutter, temperature: temperature,
+                            lensPosition: lensPosition, evBias: evBias)
+        sessionQueue.async { [self] in
+            let old = manual
+            manual = m
+            applyManual(from: old)
+        }
+    }
+
+    // MARK: - Applying to the device (sessionQueue)
+
+    private func applyManual(from old: ManualState? = nil, force: Bool = false) {
+        guard let d = device else { return }
+        do { try d.lockForConfiguration() } catch { return }
+        defer { d.unlockForConfiguration() }
+        let m = manual
+
+        // Values that the live readout updates while a setting is on auto must not count as changes,
+        // or every EV drag would reset a tapped focus point back to the centre.
+        let exposureChanged = force || old == nil || old!.isoAuto != m.isoAuto || old!.shutterAuto != m.shutterAuto
+            || (!m.isoAuto && old!.iso != m.iso) || (!m.shutterAuto && old!.shutter != m.shutter)
+            || old!.evBias != m.evBias
+        let wbChanged = force || old == nil || old!.wbAuto != m.wbAuto || (!m.wbAuto && old!.temperature != m.temperature)
+        let focusChanged = force || old == nil || old!.focusAuto != m.focusAuto || (!m.focusAuto && old!.lensPosition != m.lensPosition)
+
+        if exposureChanged {
+            let fmt = d.activeFormat
+            let durRange = fmt.minExposureDuration.seconds...max(fmt.maxExposureDuration.seconds, fmt.minExposureDuration.seconds)
+            let isoRange = fmt.minISO...max(fmt.maxISO, fmt.minISO)
+            if m.isoAuto && m.shutterAuto {
+                if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+            } else if d.isExposureModeSupported(.custom) {
+                // Fully manual, or semi-auto (the auto half is then driven by semiAutoStep).
+                let isoValue = m.isoAuto ? d.iso : m.iso
+                let durValue = m.shutterAuto ? min(d.exposureDuration.seconds, autoShutterLimit) : m.shutter
+                d.setExposureModeCustom(duration: CMTime(seconds: durValue.clamped(to: durRange), preferredTimescale: 1_000_000_000),
+                                        iso: isoValue.clamped(to: isoRange), completionHandler: nil)
+            }
+            d.setExposureTargetBias(m.evBias.clamped(to: d.minExposureTargetBias...d.maxExposureTargetBias), completionHandler: nil)
+        }
+
+        if wbChanged {
+            if m.wbAuto {
+                if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }
+            } else if d.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                let tt = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: m.temperature, tint: 0)
+                var g = d.deviceWhiteBalanceGains(for: tt)
+                let maxGain = d.maxWhiteBalanceGain
+                g.redGain = g.redGain.clamped(to: 1...maxGain)
+                g.greenGain = g.greenGain.clamped(to: 1...maxGain)
+                g.blueGain = g.blueGain.clamped(to: 1...maxGain)
+                d.setWhiteBalanceModeLocked(with: g, completionHandler: nil)
+            }
+        }
+
+        if focusChanged {
+            if m.focusAuto {
+                if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+                if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+            } else if d.isLockingFocusWithCustomLensPositionSupported {
+                d.setFocusModeLocked(lensPosition: m.lensPosition, completionHandler: nil)
+            }
+        }
+    }
+
+    /// Shutter priority / ISO priority: nudge the auto half towards the meter target.
+    private func semiAutoStep(_ d: AVCaptureDevice) {
+        let m = manual
+        guard m.isoAuto != m.shutterAuto, d.exposureMode == .custom else { return }
+        let off = d.exposureTargetOffset
+        guard off.isFinite, abs(off) > 0.08 else { return }
+        let factor = pow(2.0, -Double(off) * 0.6)
+        let fmt = d.activeFormat
+        do { try d.lockForConfiguration() } catch { return }
+        defer { d.unlockForConfiguration() }
+        if m.isoAuto {
+            let newISO = (Double(d.iso) * factor).clamped(to: Double(fmt.minISO)...Double(max(fmt.maxISO, fmt.minISO)))
+            d.setExposureModeCustom(duration: AVCaptureDevice.currentExposureDuration, iso: Float(newISO), completionHandler: nil)
+        } else {
+            let hi = max(min(fmt.maxExposureDuration.seconds, autoShutterLimit), fmt.minExposureDuration.seconds)
+            let newDur = (d.exposureDuration.seconds * factor).clamped(to: fmt.minExposureDuration.seconds...hi)
+            d.setExposureModeCustom(duration: CMTime(seconds: newDur, preferredTimescale: 1_000_000_000),
+                                    iso: AVCaptureDevice.currentISO, completionHandler: nil)
+        }
+    }
+
+    /// Tap on the preview: point in portrait image coordinates, 0...1, top-left origin.
+    func focusAndExpose(atPortraitPoint p: CGPoint) {
+        // To sensor (landscape) coordinates; the selfie preview is mirrored.
+        let z = currentZoomForUI
+        let q = CGPoint(x: 0.5 + (p.x - 0.5) / z, y: 0.5 + (p.y - 0.5) / z)   // undo the 48 mm crop
+        let poi = isFront ? CGPoint(x: q.y, y: q.x) : CGPoint(x: q.y, y: 1 - q.x)
+        sessionQueue.async { [self] in
+            guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+            defer { d.unlockForConfiguration() }
+            if manual.focusAuto, d.isFocusPointOfInterestSupported, d.isFocusModeSupported(.autoFocus) {
+                d.focusPointOfInterest = poi
+                d.focusMode = .autoFocus                       // focus once on that spot…
+                d.isSubjectAreaChangeMonitoringEnabled = true   // …until the scene changes
+            }
+            if manual.isoAuto && manual.shutterAuto, d.isExposurePointOfInterestSupported {
+                d.exposurePointOfInterest = poi
+                d.exposureMode = .continuousAutoExposure
+            }
+        }
+    }
+
+    @objc private func subjectAreaChanged() {
+        sessionQueue.async { [self] in
+            guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+            defer { d.unlockForConfiguration() }
+            d.isSubjectAreaChangeMonitoringEnabled = false
+            if manual.focusAuto, d.isFocusModeSupported(.continuousAutoFocus) {
+                if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+                d.focusMode = .continuousAutoFocus
+            }
+            if manual.isoAuto && manual.shutterAuto, d.isExposurePointOfInterestSupported {
+                d.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                d.exposureMode = .continuousAutoExposure
+            }
+        }
+    }
+
+    // MARK: - Live readouts
+
+    private func startPolling() {
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.poll() }
+    }
+
+    private func poll() {
+        sessionQueue.async { [weak self] in
+            guard let self, let d = self.device else { return }
+            self.semiAutoStep(d)
+            // Gains can sit outside the 1...max range under strong tungsten light;
+            // converting those throws an ObjC exception, so clamp them first.
+            var gains = d.deviceWhiteBalanceGains
+            let maxGain = d.maxWhiteBalanceGain
+            gains.redGain = gains.redGain.clamped(to: 1...maxGain)
+            gains.greenGain = gains.greenGain.clamped(to: 1...maxGain)
+            gains.blueGain = gains.blueGain.clamped(to: 1...maxGain)
+            let temp = d.temperatureAndTintValues(for: gains).temperature
+            let isoNow = d.iso, durNow = d.exposureDuration.seconds, lensNow = d.lensPosition
+            let off = d.exposureTargetOffset
+            let focusing = d.isAdjustingFocus
+            DispatchQueue.main.async {
+                if self.isFocusing != focusing { self.isFocusing = focusing }
+                if self.isoAuto, abs(self.iso - isoNow) > 0.5 { self.iso = isoNow }
+                if self.shutterAuto, durNow.isFinite, abs(self.shutter - durNow) > 1e-6 { self.shutter = durNow }
+                if self.wbAuto, temp.isFinite, abs(self.temperature - temp) > 20 { self.temperature = temp }
+                if self.focusAuto, abs(self.lensPosition - lensNow) > 0.005 { self.lensPosition = lensNow }
+                if off.isFinite, abs(self.meterOffset - off) > 0.05 { self.meterOffset = off }
+            }
+        }
+    }
+
+    @objc private func orientationChanged() {
+        let o = UIDevice.current.orientation
+        if o.isPortrait || o.isLandscape {
+            let portrait = o == .portrait
+            sessionQueue.async { self.deviceIsPortrait = portrait }
+        }
+        switch o {
+        case .portrait: captureAngle = 90
+        case .portraitUpsideDown: captureAngle = 270
+        case .landscapeLeft: captureAngle = 0
+        case .landscapeRight: captureAngle = 180
+        default: break
+        }
+    }
+
+    // MARK: - Look (preset or LUT)
+
+    /// The look to shoot with: shown live and rendered into the photo by the editor's engine.
+    /// `g` is the LUT for the recipe's profile.
+    func setLook(_ recipe: EditRecipe, grade g: Grade?) {
+        look = recipe
+        grade = g
+        videoQueue.async { [self] in
+            lookRecipe = recipe
+            guard let g else { lookApplier = nil; return }
+            if let a = lookApplier, a.lutID == g.lutID, a.space == g.space {
+                a.intensity = g.intensity
+            } else {
+                lookApplier = LUTApplier(grade: g)
+            }
+        }
+    }
+
+    // MARK: - Preview match
+
+    private func matchKey(look: BaseLook, mode: RawMode, front: Bool) -> String {
+        "\(look.rawValue)-\(mode == .proRAW ? "proraw" : "raw")-\(front ? "front" : "back")"
+    }
+
+    /// Load the match for the current base / RAW format / camera and put it on the live view.
+    private func refreshMatch() {
+        let look = baseLook
+        let key = matchKey(look: look, mode: rawMode, front: isFront)
+        matchQueue.async { [self] in
+            let m = matcher(for: key)
+            publishMatch(m)
+        }
+    }
+
+    /// matchQueue
+    private func matcher(for key: String) -> PreviewMatcher {
+        if let m = matchers[key] { return m }
+        let m = PreviewMatcher(key: key)
+        matchers[key] = m
+        return m
+    }
+
+    /// matchQueue
+    private func learn(key: String, preview: [Float], developed: CIImage) {
+        guard let target = MatchSampler.sample(developed), target.count == preview.count else { return }
+        let m = matcher(for: key)
+        m.add(preview: preview, target: target)
+        let current = matchKey(look: baseLookSnapshot, mode: rawModeSnapshot, front: isFrontSnapshot)
+        if current == key { publishMatch(m) }
+    }
+
+    /// matchQueue
+    private func publishMatch(_ m: PreviewMatcher) {
+        let lut = m.makeLUT()
+        let shots = m.shots
+        let applier = lut.map { LUTApplier(grade: Grade(lutID: "match-\(m.key)-\(shots)", lut: $0, space: .sRGB, intensity: 1)) }
+        videoQueue.async { self.matchApplier = applier }
+        DispatchQueue.main.async { self.matchShots = shots }
+    }
+
+    func resetMatch() {
+        let key = matchKey(look: baseLook, mode: rawMode, front: isFront)
+        matchQueue.async { [self] in
+            let m = matcher(for: key)
+            m.reset()
+            publishMatch(m)
+        }
+    }
+
+    // Thread-safe-enough copies of main-thread settings for the match queue.
+    private var baseLookSnapshot: BaseLook { DispatchQueue.main.sync { baseLook } }
+    private var rawModeSnapshot: RawMode { DispatchQueue.main.sync { rawMode } }
+    private var isFrontSnapshot: Bool { DispatchQueue.main.sync { isFront } }
+
+    // MARK: - Capture
+
+    func capture() {
+        let mode = rawMode, save = saveMode, look = baseLook, grade = grade, angle = captureAngle
+        let recipe = self.look
+        let zoom = currentZoom
+        let heic = heicSize
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        processingCount += 1
+
+        sessionQueue.async { [self] in
+            guard configured else { captureFinished(id: nil, result: .failure(CamError.noCamera)); return }
+            // The coordinator knows how each camera is mounted; fall back to the device orientation.
+            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
+                c.videoRotationAngle = shotAngle
+            }
+            // RAW is needed when it's saved or when ShaiCam develops it itself;
+            // Apple's processed photo is needed when the LUT goes on top of it ("as seen").
+            let wantRaw = save != .gradedOnly || look != .apple
+            let wantProcessed = save != .rawOnly && look == .apple
+            let hevc: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.hevc]
+
+            let settings: AVCapturePhotoSettings
+            if wantRaw {
+                let formats = photoOutput.availableRawPhotoPixelFormatTypes
+                let format: OSType? = mode == .proRAW
+                    ? formats.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) })
+                    : formats.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
+                guard let format else { captureFinished(id: nil, result: .failure(CamError.rawUnavailable)); return }
+                settings = wantProcessed
+                    ? AVCapturePhotoSettings(rawPixelFormatType: format, processedFormat: hevc)
+                    : AVCapturePhotoSettings(rawPixelFormatType: format)
+            } else {
+                settings = AVCapturePhotoSettings(format: hevc)       // HEIC only, as seen: no RAW at all
+            }
+            // 12 MP HEIC-only doesn't need the 48 MP readout: much faster.
+            let needBig = save != .gradedOnly || heic != .mp12 || currentZoom > 1
+            if needBig && (!wantRaw || mode == .proRAW) {
+                settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
+            }
+            settings.photoQualityPrioritization = (wantRaw && mode == .bayer) ? .speed : .balanced
+            // Grab the live frame of this moment: its brightness anchors the RAW develop's exposure,
+            // and it's compared with the developed RAW later.
+            let key = matchKey(look: look, mode: mode, front: device?.position == .front)
+            let liveSample: [Float]? = videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
+            let previewSample: [Float]? = liveSample
+            var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
+                                         crop: currentZoom, mirror: device?.position == .front)
+            options.recipe = recipe
+            // Sensor RAW has no Apple rendering to follow: expose it to the camera's metering
+            // (the live view). ProRAW keeps Apple's own rendering, as Lightroom shows it.
+            if mode == .bayer {
+                options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
+                options.recoverHighlights = true
+            }
+            let previewPortrait = videoQueue.sync { (lastFrame?.extent.height ?? 0) >= (lastFrame?.extent.width ?? 1) }
+            let id = settings.uniqueID
+            let processor = PhotoCaptureProcessor(
+                saveMode: save, options: options, developQueue: developQueue,
+                willCapture: { [weak self] in self?.blink() },
+                developed: { [weak self] thumb in
+                    DispatchQueue.main.async { if let thumb { self?.lastThumbnail = thumb } }
+                },
+                calibrate: { [weak self] base in
+                    guard let self, let previewSample else { return }
+                    let basePortrait = base.extent.height >= base.extent.width
+                    guard basePortrait == previewPortrait else { return }   // held sideways: skip
+                    self.matchQueue.async { self.learn(key: key, preview: previewSample, developed: base) }
+                },
+                rawSaved: { [weak self] assetID, preview in
+                    // The DNG keeps the whole sensor; the 48 / 200 mm framing travels with it as a crop,
+                    // so Process, export and the library show the photo as it was shot.
+                    var saved = recipe
+                    if zoom > 1.001 {
+                        let f = Double(1 / zoom)
+                        saved.crop = CropRect(x: (1 - f) / 2, y: (1 - f) / 2, w: f, h: f)
+                    }
+                    DispatchQueue.main.async { self?.onRawSaved?(assetID, saved, preview) }
+                },
+                completion: { [weak self] result in self?.captureFinished(id: id, result: result) })
+            inFlight[id] = processor
+            photoOutput.capturePhoto(with: settings, delegate: processor)
+        }
+    }
+
+    private func captureFinished(id: Int64?, result: Result<UIImage?, Error>) {
+        if let id { sessionQueue.async { self.inFlight[id] = nil } }
+        DispatchQueue.main.async {
+            self.processingCount = max(0, self.processingCount - 1)
+            switch result {
+            case .success(let thumb): if let thumb { self.lastThumbnail = thumb }
+            case .failure(let error): self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func blink() {
+        DispatchQueue.main.async {
+            self.shutterBlink = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { self.shutterBlink = false }
+        }
+    }
+}
+
+// MARK: - Live preview frames
+
+extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        var image = CIImage(cvPixelBuffer: buffer)
+        if previewCrop > 1 {
+            let e = image.extent
+            let w = e.width / previewCrop, h = e.height / previewCrop
+            image = image.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+                .transformed(by: CGAffineTransform(translationX: -(e.midX - w / 2), y: -(e.midY - h / 2)))
+        }
+        // Downscale to screen size first so the LUT only runs on the pixels we show.
+        let target = renderer.targetSize
+        if target.width > 0 {
+            let s = min(target.width / image.extent.width, target.height / image.extent.height)
+            if s < 1 { image = image.transformed(by: CGAffineTransform(scaleX: s, y: s)) }
+        }
+        lastFrame = image                                       // un-graded, for calibration
+        if let match = matchApplier { image = match.apply(image) }   // → looks like the RAW develop
+        if let sink = stripSink, frameCount % 6 == 0 {        // ~5 fps to the LUT strip
+            let e = image.extent
+            let f = CIFilter.lanczosScaleTransform()
+            f.inputImage = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            f.scale = Float(200 / max(e.width, e.height))
+            f.aspectRatio = 1
+            if let small = f.outputImage { sink(small) }
+        }
+        if !lookRecipe.isNeutral || lookApplier != nil {
+            let e = image.extent
+            image = EditPipeline.process(EditPipeline.previewWBShift(image, lookRecipe), lookRecipe,
+                                         applier: lookApplier, peak: 1).cropped(to: e)
+        }
+        renderer.push(image)
+
+        frameCount += 1
+        if frameCount % 8 == 0 { updateHistogram(image) }
+    }
+
+    private func updateHistogram(_ image: CIImage) {
+        let count = 32
+        histogramFilter.inputImage = image
+        histogramFilter.extent = image.extent
+        histogramFilter.count = count
+        histogramFilter.scale = 1
+        guard let output = histogramFilter.outputImage else { return }
+        var bins = [Float](repeating: 0, count: count * 4)
+        histogramContext.render(output, toBitmap: &bins, rowBytes: count * 16,
+                                bounds: CGRect(x: 0, y: 0, width: count, height: 1),
+                                format: .RGBAf, colorSpace: nil)
+        var lum = (0..<count).map { i in 0.3 * bins[i * 4] + 0.59 * bins[i * 4 + 1] + 0.11 * bins[i * 4 + 2] }
+        let peak = max(lum.max() ?? 1, 1e-6)
+        lum = lum.map { min(1, sqrt($0 / peak)) }
+        DispatchQueue.main.async { self.histogram = lum }
+    }
+}

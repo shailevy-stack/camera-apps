@@ -1,0 +1,118 @@
+# Shared build: generates the Xcode project, archives it in Release with cloud signing
+# (App Store Connect API key) and uploads it to TestFlight.
+name: build
+on:
+  workflow_call:
+    inputs:
+      folder:  { required: true, type: string }   # shaicam / errorcam
+      project: { required: true, type: string }   # ShaiCam / errorcam (project.yml name)
+      upload:  { required: false, type: boolean, default: true }
+    secrets:
+      ASC_KEY_ID:    { required: true }
+      ASC_ISSUER_ID: { required: true }
+      ASC_KEY_P8:    { required: true }
+      TEAM_ID:       { required: true }
+
+jobs:
+  testflight:
+    runs-on: macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: ${{ inputs.folder }}
+    env:
+      KEY_PATH: ${{ github.workspace }}/../AuthKey.p8
+      ARCHIVE: ${{ github.workspace }}/../app.xcarchive
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Newest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: API key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: printf '%s\n' "$ASC_KEY_P8" > "$KEY_PATH"
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Archive
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          BUILD=$(TZ=Europe/Berlin date +%Y%m%d%H%M)
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          set +e
+          xcodebuild -project "${{ inputs.project }}.xcodeproj" -scheme "${{ inputs.project }}" \
+            -configuration Release -destination "generic/platform=iOS" -archivePath "$ARCHIVE" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION=$BUILD \
+            archive > ../archive.log 2>&1
+          STATUS=$?
+          {
+            echo "### ${{ inputs.project }} build $BUILD"
+            echo '```'
+            grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" ../archive.log | sort -u | head -80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" ../archive.log | sort -u | head -80
+          exit $STATUS
+
+      - name: Upload to TestFlight
+        if: ${{ inputs.upload }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+        run: |
+          cat > ../ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PLIST
+          set +e
+          xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist ../ExportOptions.plist \
+            -exportPath ../export -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            > ../upload.log 2>&1
+          STATUS=$?
+          {
+            echo "### Upload"
+            echo '```'
+            grep -iE "error|upload succeeded|uploaded|EXPORT (SUCCEEDED|FAILED)" ../upload.log | sort -u | head -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -iE "error|upload succeeded|uploaded|EXPORT (SUCCEEDED|FAILED)" ../upload.log | sort -u | head -40
+          exit $STATUS
+
+      - name: Keep logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ inputs.folder }}
+          path: |
+            ${{ github.workspace }}/../archive.log
+            ${{ github.workspace }}/../upload.log
+          if-no-files-found: ignore
+
+      - name: Remove key
+        if: always()
+        run: rm -f "$KEY_PATH"

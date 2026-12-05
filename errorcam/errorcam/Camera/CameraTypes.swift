@@ -1,0 +1,68 @@
+import Foundation
+import CoreGraphics
+
+/// The three controls of version 1.
+enum Control: String, CaseIterable, Identifiable {
+    case depth, shutter, ev
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .depth: "DEPTH"
+        case .shutter: "SHUTTER"
+        case .ev: "EXP.COMP"
+        }
+    }
+}
+
+/// Colour or black & white, each with one of Shai's LUTs.
+enum FilmMode: String, CaseIterable, Identifiable {
+    case colour = "COL"
+    case mono = "B&W"
+    var id: String { rawValue }
+
+    var lutResource: String {
+        switch self {
+        case .colour: "Kodak_E100G"
+        case .mono: "Ilford_Delta_800"
+        }
+    }
+
+    var stock: String {
+        switch self {
+        case .colour: "E100G"
+        case .mono: "DELTA 800"
+        }
+    }
+}
+
+/// A LUT ready to be applied, plus how strongly.
+struct Grade {
+    let lutID: String
+    let lut: CubeLUT
+    let space: LUTInputSpace
+    let intensity: Float
+}
+
+enum CamError: LocalizedError {
+    case noCamera, rawUnavailable, noRawData, developFailed, photosAccessDenied, busy
+
+    var errorDescription: String? {
+        switch self {
+        case .noCamera: "ERR camera not available"
+        case .rawUnavailable: "ERR sensor RAW not available on this camera"
+        case .noRawData: "ERR the camera returned no RAW data"
+        case .developFailed: "ERR develop failed"
+        case .photosAccessDenied: "ERR no access to Photos. Settings › errorcam"
+        case .busy: "ERR still exposing"
+        }
+    }
+}
+
+/// A focal length in the lens row: a physical camera plus an optional centre crop (2× = 48 mm / 200 mm).
+struct Lens: Identifiable, Equatable {
+    let id: String          // "<deviceID>@<zoom>"
+    let deviceID: String
+    let zoom: CGFloat
+    let focal: Int          // 35 mm equivalent
+}

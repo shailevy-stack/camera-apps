@@ -1,0 +1,494 @@
+import SwiftUI
+import AVKit
+
+struct CameraView: View {
+    @EnvironmentObject private var camera: ErrorCamera
+    @EnvironmentObject private var gallery: GalleryModel
+
+    @AppStorage("activeControl") private var active: Control = .depth
+    @State private var showGallery = false
+    @State private var showLatest = false
+    @State private var focusMark: CGPoint?
+    @State private var markTick = 0
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                Header()
+                Telemetry()
+
+                ZStack {
+                    PreviewView(renderer: camera.renderer, onTap: { imagePoint, viewPoint in
+                        camera.focusAndMeter(atPortraitPoint: imagePoint)
+                        focusMark = viewPoint
+                        markTick += 1
+                    }, blockedBottom: camera.isFront ? 0 : 56)
+                    ViewfinderOverlay().allowsHitTesting(false)
+                    if let p = focusMark {
+                        Crosshair(focusing: camera.isFocusing)
+                            .position(p)
+                            .allowsHitTesting(false)
+                            .task(id: markTick) {
+                                try? await Task.sleep(for: .seconds(1.6))
+                                focusMark = nil
+                            }
+                    }
+                    if camera.shutterBlink { Color.black }
+                }
+                .frame(maxWidth: .infinity)
+                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .clipped()
+                .overlay(Rectangle().stroke(Theme.line, lineWidth: 1))
+                .overlay(alignment: .bottom) {
+                    if !camera.isFront { LensRow().padding(.bottom, 10) }
+                }
+                .layoutPriority(1)
+
+                ControlCells(active: $active)
+                Dial(control: active)
+
+                BottomBar(showLatest: $showLatest, showGallery: $showGallery)
+                    .frame(minHeight: 84, maxHeight: .infinity)
+            }
+
+            if let message = camera.errorMessage {
+                VStack {
+                    Text(message)
+                        .font(Mono.font(12, bold: true))
+                        .foregroundStyle(Theme.bg)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Theme.accent)
+                        .padding(.top, 96)
+                    Spacer()
+                }
+                .task(id: message) {
+                    try? await Task.sleep(for: .seconds(3))
+                    camera.errorMessage = nil
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onChange(of: showLatest || showGallery) { _, away in
+            if away {
+                Task {
+                    try? await Task.sleep(for: .seconds(0.8))
+                    if showLatest || showGallery { camera.pause() }
+                }
+            } else {
+                Task { await camera.start() }
+            }
+        }
+        .task {
+            await camera.start()
+            await gallery.requestAccess()
+        }
+        // Camera Control button and volume buttons fire the shutter.
+        .onCameraCaptureEvent { event in
+            if event.phase == .ended { camera.capture() }
+        }
+        .fullScreenCover(isPresented: $showLatest) {
+            LatestPhotoFlow().environmentObject(gallery)
+                .environment(\.goToCamera, backToCamera)
+        }
+        .fullScreenCover(isPresented: $showGallery) {
+            GalleryView().environmentObject(gallery)
+                .environment(\.goToCamera, backToCamera)
+        }
+    }
+
+    private var backToCamera: () -> Void {
+        { showLatest = false; showGallery = false }
+    }
+}
+
+/// Thumbnail → the latest photo; its grid button swaps to the library in the same screen.
+private struct LatestPhotoFlow: View {
+    @State private var showGrid = false
+    var body: some View {
+        if showGrid {
+            GalleryView()
+        } else {
+            AssetPager(index: 0, onShowAll: { showGrid = true })
+        }
+    }
+}
+
+// MARK: - Header
+
+private struct Header: View {
+    @EnvironmentObject private var camera: ErrorCamera
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("errorcam").font(Mono.font(17, bold: true)).foregroundStyle(Theme.text)
+            Text("v\(Self.version) LAB").font(Mono.font(10)).foregroundStyle(Theme.secondary)
+            Spacer()
+            Text(camera.sceneK == nil ? "METERING…" : sceneText)
+                .font(Mono.font(10))
+                .foregroundStyle(camera.sceneK == nil ? Theme.accent : Theme.muted)
+            Button { camera.toggleFront() } label: {
+                Text(camera.isFront ? "[FRONT]" : "[BACK]")
+                    .font(Mono.font(11, bold: true))
+                    .foregroundStyle(camera.isFront ? Theme.accent : Theme.muted)
+                    .frame(minWidth: 52, minHeight: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(camera.isFront ? "Switch to back camera" : "Switch to selfie camera")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .frame(height: 40)
+    }
+
+    /// Scene brightness as EV at ISO 100 through the main lens (f/1.78).
+    private var sceneText: String {
+        guard let k = camera.sceneK else { return "" }
+        let ev100 = log2(100 * 1.78 * 1.78 / k)
+        return String(format: "SCENE EV%+.1f  MTR%+.1f", ev100, camera.meterOffset)
+    }
+
+    static var version: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+}
+
+// MARK: - Telemetry: what the sensor really does, and what errorcam adds
+
+private struct Telemetry: View {
+    @EnvironmentObject private var camera: ErrorCamera
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let p = camera.plan {
+                line([
+                    ("SNS", Theme.secondary),
+                    ("ISO \(ErrorCamera.isoText(p.iso))", Theme.text),
+                    (ErrorCamera.shutterText(p.duration), Theme.text),
+                    (p.stacked ? "×\(p.frames) / \(ErrorCamera.shutterText(p.span))" : "×1", p.stacked ? Theme.accent : Theme.muted),
+                ])
+                line([
+                    ("PUSH", Theme.secondary),
+                    (String(format: "%+.1f", p.push), Theme.text),
+                    ("EFF ISO \(ErrorCamera.isoText(p.effectiveISO))", Theme.text),
+                    warning(p),
+                ])
+            } else {
+                line([("SNS", Theme.secondary), ("— waiting for the meter", Theme.muted)])
+                line([("PUSH", Theme.secondary), ("—", Theme.muted)])
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+    }
+
+    private func warning(_ p: ExposurePlan) -> (String, Color) {
+        if p.floorStops > 0.05 { return (String(format: "FLOOR -%.1f", p.floorStops), Theme.accent) }
+        if p.extraPush > 0.05 { return (String(format: "UNDER +%.1f", p.extraPush), Theme.accent) }
+        return (camera.mode.stock, Theme.muted)
+    }
+
+    private func line(_ parts: [(String, Color)]) -> some View {
+        HStack(spacing: 10) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { i, part in
+                Text(part.0)
+                    .font(Mono.font(11, bold: i > 0))
+                    .foregroundStyle(part.1)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+// MARK: - Viewfinder overlays
+
+private struct ViewfinderOverlay: View {
+    @EnvironmentObject private var camera: ErrorCamera
+
+    var body: some View {
+        ZStack {
+            VStack {
+                HStack(alignment: .top) {
+                    Text(liveText)
+                        .font(Mono.font(10, bold: true))
+                        .foregroundStyle(Theme.text)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(Color.black.opacity(0.55))
+                    Spacer()
+                    Histogram(bins: camera.histogram)
+                        .frame(width: 96, height: 34)
+                }
+                Spacer()
+                HStack {
+                    if let pv = camera.previewPlan, pv != camera.plan {
+                        Text("PV ISO \(ErrorCamera.isoText(pv.iso)) \(ErrorCamera.shutterText(pv.duration)) \(String(format: "%+.1f", pv.push))")
+                            .font(Mono.font(9))
+                            .foregroundStyle(Theme.text.opacity(0.8))
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55))
+                    }
+                    Spacer()
+                }
+                .padding(.bottom, camera.isFront ? 0 : 46)
+            }
+            .padding(10)
+
+            if let s = camera.status {
+                Text(s)
+                    .font(Mono.font(14, bold: true))
+                    .foregroundStyle(Theme.bg)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Theme.text)
+            }
+        }
+    }
+
+    /// The viewfinder is an approximation whenever it can't run the real exposure live.
+    private var liveText: String {
+        guard let p = camera.plan, let pv = camera.previewPlan else { return "LIVE" }
+        return p == pv ? "LIVE" : "LIVE ≈"
+    }
+}
+
+private struct Histogram: View {
+    let bins: [Float]
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            ForEach(Array(bins.enumerated()), id: \.offset) { _, v in
+                Rectangle()
+                    .fill(Theme.text.opacity(0.8))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: max(1, CGFloat(v) * 28))
+            }
+        }
+        .padding(3)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .background(Color.black.opacity(0.55))
+        .opacity(bins.isEmpty ? 0 : 1)
+    }
+}
+
+private struct Crosshair: View {
+    var focusing = false
+    var body: some View {
+        ZStack {
+            Rectangle().fill(focusing ? Theme.text : Theme.accent).frame(width: 1, height: 30)
+            Rectangle().fill(focusing ? Theme.text : Theme.accent).frame(width: 30, height: 1)
+            Rectangle().stroke(focusing ? Theme.text : Theme.accent, lineWidth: 1).frame(width: 12, height: 12)
+        }
+        .frame(width: 44, height: 44)
+    }
+}
+
+// MARK: - DEPTH · SHUTTER · EXP.COMP
+
+private struct ControlCells: View {
+    @EnvironmentObject private var camera: ErrorCamera
+    @Binding var active: Control
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Control.allCases) { c in
+                let on = active == c
+                Button { active = c } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        CapsLabel(text: c.title, color: on ? Theme.accent : Theme.secondary)
+                        Text(camera.valueText(c))
+                            .font(Mono.font(19, bold: true))
+                            .foregroundStyle(camera.isDefault(c) && c != .depth ? Theme.muted : Theme.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .padding(.leading, 14)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .background(on ? Theme.surface : Color.clear)
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(on ? Theme.accent : Color.clear).frame(height: 2)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if c != Control.allCases.last {
+                    Rectangle().fill(Theme.hairline).frame(width: 1)
+                }
+            }
+        }
+        .frame(height: 54)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+}
+
+/// A ruler that slides under a fixed red index: 1/3-stop ticks, labels on whole stops.
+private struct Dial: View {
+    @EnvironmentObject private var camera: ErrorCamera
+    let control: Control
+    @State private var dragStart: Double?
+    private let pointsPerStop: CGFloat = 36
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button { camera.reset(control) } label: {
+                Text(resetTitle)
+                    .font(Mono.font(11, bold: true))
+                    .foregroundStyle(camera.isDefault(control) ? Theme.bg : Theme.muted)
+                    .padding(.horizontal, 8).frame(height: 26)
+                    .background(camera.isDefault(control) ? Theme.text : Color.clear)
+                    .overlay(Rectangle().stroke(camera.isDefault(control) ? Color.clear : Theme.border))
+            }
+            .buttonStyle(.plain)
+            .frame(width: 64)
+
+            Button { camera.step(control, -1) } label: {
+                Text("<").font(Mono.font(16, bold: true)).frame(width: 30, height: 44)
+            }
+            .buttonStyle(.plain).foregroundStyle(Theme.muted)
+
+            ruler
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { g in
+                            if dragStart == nil { dragStart = camera.dialValue(control) }
+                            camera.setDial(control, (dragStart ?? 0) - Double(g.translation.width / pointsPerStop))
+                        }
+                        .onEnded { _ in dragStart = nil }
+                )
+
+            Button { camera.step(control, +1) } label: {
+                Text(">").font(Mono.font(16, bold: true)).frame(width: 30, height: 44)
+            }
+            .buttonStyle(.plain).foregroundStyle(Theme.muted)
+        }
+        .padding(.trailing, 6)
+        .frame(height: 58)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+
+    private var resetTitle: String {
+        switch control {
+        case .depth: "D0"
+        case .shutter: "AUTO"
+        case .ev: "±0"
+        }
+    }
+
+    private var ruler: some View {
+        let value = camera.dialValue(control)
+        let range = camera.dialRange(control)
+        return Canvas { ctx, size in
+            let mid = size.width / 2
+            let first = Int((range.lowerBound * 3).rounded(.up))
+            let last = Int((range.upperBound * 3).rounded(.down))
+            for i in first...max(first, last) {
+                let u = Double(i) / 3
+                let x = mid + CGFloat(u - value) * pointsPerStop
+                guard x > -40, x < size.width + 40 else { continue }
+                let whole = i % 3 == 0
+                var p = Path()
+                p.move(to: CGPoint(x: x, y: 8))
+                p.addLine(to: CGPoint(x: x, y: whole ? 22 : 15))
+                ctx.stroke(p, with: .color(whole ? Theme.muted : Theme.border), lineWidth: 1)
+                if whole {
+                    ctx.draw(Text(camera.dialLabel(control, u)).font(Mono.font(9)).foregroundStyle(Theme.secondary),
+                             at: CGPoint(x: x, y: 34))
+                }
+            }
+            var index = Path()
+            index.move(to: CGPoint(x: mid, y: 2))
+            index.addLine(to: CGPoint(x: mid, y: 26))
+            ctx.stroke(index, with: .color(Theme.accent), lineWidth: 2)
+        }
+        .frame(height: 44)
+        .mask(LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing))
+    }
+}
+
+// MARK: - Bottom bar
+
+private struct BottomBar: View {
+    @EnvironmentObject private var camera: ErrorCamera
+    @EnvironmentObject private var gallery: GalleryModel
+    @Binding var showLatest: Bool
+    @Binding var showGallery: Bool
+
+    var body: some View {
+        HStack {
+            Button {
+                gallery.reload()
+                if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
+            } label: {
+                ZStack {
+                    if let thumb = camera.lastThumbnail {
+                        Image(uiImage: thumb).resizable().scaledToFill()
+                    } else if let first = gallery.assets.first {
+                        AssetThumbnail(asset: first, showBadges: false)
+                    } else {
+                        Theme.surface
+                    }
+                    if camera.processingCount > 0 {
+                        Color.black.opacity(0.5)
+                        Text("\(camera.processingCount)").font(Mono.font(13, bold: true)).foregroundStyle(Theme.text)
+                    }
+                }
+                .frame(width: 50, height: 50)
+                .clipped()
+                .overlay(Rectangle().stroke(Theme.border, lineWidth: 1))
+            }
+            .accessibilityLabel("Open gallery")
+            .frame(width: 110, alignment: .leading)
+
+            Spacer()
+
+            Button { camera.capture() } label: {
+                ZStack {
+                    Rectangle().stroke(Theme.text, lineWidth: 1.5).frame(width: 72, height: 72)
+                    if camera.exposing {
+                        Rectangle().stroke(Theme.accent, lineWidth: 2).frame(width: 56, height: 56)
+                    } else {
+                        Rectangle().fill(Theme.accent).frame(width: 58, height: 58)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Take photo")
+
+            Spacer()
+
+            BoxedSegments(options: FilmMode.allCases, selection: $camera.mode) { $0.rawValue }
+                .frame(width: 110, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+}
+
+// MARK: - Lenses
+
+private struct LensRow: View {
+    @EnvironmentObject private var camera: ErrorCamera
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(camera.lenses) { lens in
+                let on = lens.id == camera.currentLensID
+                Button { camera.selectLens(lens.id) } label: {
+                    Text(on ? "[\(lens.focal)]" : " \(lens.focal) ")
+                        .font(Mono.font(13, bold: on))
+                        .foregroundStyle(on ? Theme.text : Theme.muted)
+                        .frame(minWidth: 50, minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(lens.focal) millimetre")
+            }
+        }
+        .padding(.horizontal, 4)
+        .background(Color.black.opacity(0.6))
+    }
+}

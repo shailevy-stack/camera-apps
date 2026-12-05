@@ -1,0 +1,13 @@
+.DS_Store
+*.xcodeproj/
+.build/
+.tools/
+build/
+DerivedData/
+*.log
+.*.log
+team.txt
+debug/
+crashlogs/
+_to_delete/
+*.p8

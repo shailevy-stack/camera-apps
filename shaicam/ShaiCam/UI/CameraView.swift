@@ -1,0 +1,634 @@
+import SwiftUI
+import AVKit
+
+struct CameraView: View {
+    @EnvironmentObject private var camera: CameraController
+    @EnvironmentObject private var luts: LUTStore
+    @EnvironmentObject private var gallery: GalleryModel
+    @EnvironmentObject private var edits: EditStore
+
+    @State private var activeParam: Param?
+    @State private var showLUTs = false
+    @State private var showStrip = false
+    @StateObject private var strip = LUTStripModel()
+    @State private var showGallery = false
+    @State private var showLatest = false
+    @State private var focusMark: CGPoint?
+    @State private var evDragStart: Float?
+    @State private var markTick = 0
+    @AppStorage("showGrid") private var showGrid = true
+
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                TopBar(showGrid: $showGrid, showLUTManager: $showLUTs)
+
+                ZStack {
+                    PreviewView(renderer: camera.renderer, onTap: { imagePoint, viewPoint in
+                        camera.focusAndExpose(atPortraitPoint: imagePoint)
+                        focusMark = viewPoint
+                        markTick += 1
+                    }, onPan: { began, ended, dy in
+                        // Drag up = brighter: 120 pt per stop, in 0.1 steps.
+                        if began { evDragStart = camera.evBias }
+                        if let start = evDragStart {
+                            let ev = ((start - Float(dy) / 120) * 10).rounded() / 10
+                            camera.setManual(.ev, value: Double(ev))
+                            markTick += 1
+                        }
+                        if ended { evDragStart = nil }
+                    }, blockedBottom: activeParam != nil ? 88 : (camera.isFront ? 0 : 64))
+                    ViewfinderOverlay(showGrid: showGrid,
+                                      lutName: lookName)
+                        .allowsHitTesting(false)
+                    if focusMark != nil || evDragStart != nil {
+                        GeometryReader { geo in
+                            let p = focusMark ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                            FocusBracket(ev: camera.evBias, showEV: evDragStart != nil || camera.evBias != 0,
+                                         focusing: camera.isFocusing)
+                                .position(p)
+                        }
+                        .allowsHitTesting(false)
+                        .task(id: markTick) {
+                            try? await Task.sleep(for: .seconds(2))
+                            if evDragStart == nil { focusMark = nil }
+                        }
+                    }
+                    if camera.shutterBlink { Color.black }
+                }
+                .frame(maxWidth: .infinity)
+                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .overlay(alignment: .bottom) {
+                    if let p = activeParam {
+                        ParamDial(param: p)
+                            .frame(height: 88)
+                            .background(Color.black.opacity(0.62))
+                            .transition(.opacity)
+                    } else if !camera.isFront {
+                        LensRow()
+                            .padding(.bottom, 14)
+                            .transition(.opacity)
+                    }
+                }
+                .clipped()
+                .layoutPriority(1)
+
+                if showStrip {
+                    LUTStrip(model: strip, items: lookItems, selectedID: currentLookID, onSelect: { id in
+                        edits.selectedLook = id
+                    }, onStrength: { id, v in edits.setStrength(id, v) })
+                        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+                        .transition(.opacity)
+                } else {
+                    InfoStrip(active: $activeParam)
+                }
+
+                BottomBar(showStrip: $showStrip, showLatest: $showLatest, showGallery: $showGallery, lookName: lookName)
+                    .frame(minHeight: 92, maxHeight: .infinity)
+            }
+
+            if let message = camera.errorMessage {
+                VStack {
+                    Text(message)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.text)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Color(hex: 0x3A1E12), in: Capsule())
+                        .padding(.top, 60)
+                    Spacer()
+                }
+                .task(id: message) {
+                    try? await Task.sleep(for: .seconds(3))
+                    camera.errorMessage = nil
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .animation(.easeOut(duration: 0.15), value: activeParam)
+        .animation(.easeOut(duration: 0.15), value: showStrip)
+        .onChange(of: showStrip) { _, open in
+            if open {
+                activeParam = nil
+                updateStripLooks()
+                let model = strip
+                camera.setLUTStripSink { [weak model] frame in model?.push(frame) }
+            } else {
+                camera.setLUTStripSink(nil)
+                strip.clear()
+            }
+        }
+        .onChange(of: activeParam) { _, p in if p != nil { showStrip = false } }
+        .onChange(of: showLatest || showGallery) { _, away in
+            if away {
+                Task {
+                    try? await Task.sleep(for: .seconds(0.8))   // let a just-taken photo arrive first
+                    if showLatest || showGallery { camera.pause() }
+                }
+            } else {
+                Task { await camera.start() }
+            }
+        }
+        .task {
+            await camera.start()
+            await gallery.requestAccess()
+        }
+        .onAppear {
+            if edits.selectedLook.isEmpty {        // first run: carry over the LUT chosen before looks existed
+                edits.selectedLook = luts.selectedID.map { "l:\($0)" } ?? "none"
+            }
+            applyLook()
+            camera.onRawSaved = { [edits] id, recipe, preview in
+                MainActor.assumeIsolated {
+                    guard !recipe.isNeutral else { return }
+                    edits.save(recipe, for: id)
+                    if let preview { edits.savePreview(preview, for: id) }
+                }
+            }
+        }
+        .onChange(of: luts.selectedID) { _, id in      // picked in the LUT manager
+            edits.selectedLook = id.map { "l:\($0)" } ?? "none"
+        }
+        .onChange(of: edits.selectedLook) { applyLook(); if showStrip { updateStripLooks() } }
+        .onChange(of: edits.presets) { applyLook(); if showStrip { updateStripLooks() } }
+        .onChange(of: edits.hiddenLooks) { if showStrip { updateStripLooks() } }
+        .onChange(of: edits.lutOrder) { if showStrip { updateStripLooks() } }
+        .onChange(of: luts.revision) { applyLook(); if showStrip { updateStripLooks() } }
+        .onChange(of: edits.lookStrength) { applyLook(); if showStrip { updateStripLooks() } }
+        // Camera Control button and volume buttons fire the shutter.
+        .onCameraCaptureEvent { event in
+            if event.phase == .ended { camera.capture() }
+        }
+        .fullScreenCover(isPresented: $showLUTs) {
+            LookManagerView()
+                .environmentObject(luts)
+                .environmentObject(edits)
+        }
+        .fullScreenCover(isPresented: $showLatest) {
+            LatestPhotoFlow().environmentObject(gallery).environmentObject(luts).environmentObject(edits)
+                .environment(\.goToCamera, backToCamera)
+        }
+        .fullScreenCover(isPresented: $showGallery) {
+            GalleryView().environmentObject(gallery).environmentObject(luts).environmentObject(edits)
+                .environment(\.goToCamera, backToCamera)
+        }
+    }
+}
+
+/// Thumbnail → the latest photo; its grid button swaps to the library in the same screen.
+private struct LatestPhotoFlow: View {
+    @State private var showGrid = false
+    var body: some View {
+        if showGrid {
+            GalleryView()
+        } else {
+            AssetPager(index: 0, onShowAll: { showGrid = true })
+        }
+    }
+}
+
+extension CameraView {
+    fileprivate var backToCamera: () -> Void {
+        { showLatest = false; showGallery = false; showLUTs = false }
+    }
+
+    /// "none" / "p:<preset>" / "l:<LUT>", falling back to none if the look no longer exists.
+    fileprivate var currentLookID: String {
+        let id = edits.selectedLook
+        if id.hasPrefix("p:"), presetFor(id) != nil { return id }
+        if id.hasPrefix("l:"), luts.entries.contains(where: { "l:\($0.id)" == id }) { return id }
+        return "none"
+    }
+
+    fileprivate func presetFor(_ lookID: String) -> EditPreset? {
+        guard lookID.hasPrefix("p:") else { return nil }
+        return edits.presets.first { "p:\($0.id.uuidString)" == lookID }
+    }
+
+    fileprivate var lookItems: [StripItem] {
+        var items = [StripItem(id: "none", title: "NONE")]
+        // Switched-off looks stay out — unless it's the one in use.
+        let presets = edits.presets.filter { edits.isActive("p:\($0.id.uuidString)") || currentLookID == "p:\($0.id.uuidString)" }
+        items += presets.map {
+            StripItem(id: "p:\($0.id.uuidString)", title: $0.name.uppercased(),
+                      strength: edits.strength("p:\($0.id.uuidString)"))
+        }
+        let lutList = edits.ordered(luts.entries).filter { edits.isActive("l:\($0.id)") || currentLookID == "l:\($0.id)" }
+        items += lutList.enumerated().map { i, e in
+            StripItem(id: "l:\(e.id)", title: e.title.uppercased(), dividerBefore: i == 0,
+                      strength: edits.strength("l:\(e.id)"))
+        }
+        return items
+    }
+
+    /// The recipe (and LUT) for a look.
+    fileprivate func look(_ lookID: String) -> (recipe: EditRecipe, grade: Grade?, name: String?) {
+        func grade(_ id: String?, _ strength: Double) -> Grade? {
+            guard let id, let e = luts.entries.first(where: { $0.id == id }), let g = luts.grade(for: e) else { return nil }
+            return Grade(lutID: g.lutID, lut: g.lut, space: g.space, intensity: Float(strength))
+        }
+        if let p = presetFor(lookID) {
+            var r = p.recipe.scaled(by: edits.strength(lookID))
+            r.lookName = p.name
+            return (r, grade(r.profileID, r.profileStrength), p.name)
+        }
+        if lookID.hasPrefix("l:") {
+            let id = String(lookID.dropFirst(2))
+            guard let e = luts.entries.first(where: { $0.id == id }) else { return (EditRecipe(), nil, nil) }
+            let st = edits.strength(lookID)
+            var r = EditRecipe(profileID: id, profileStrength: st)
+            r.lookName = e.title
+            return (r, grade(id, st), e.title)
+        }
+        return (EditRecipe(), nil, nil)
+    }
+
+    fileprivate func applyLook() {
+        let l = look(currentLookID)
+        camera.setLook(l.recipe, grade: l.grade)
+        // A WB bias rides on top of the camera's own WB (auto or manual); nothing is locked.
+    }
+
+    fileprivate func updateStripLooks() {
+        strip.setLooks(lookItems.map { item in
+            if item.id == "none" { return (item.id, nil, nil) }
+            let l = look(item.id)
+            return (item.id, l.recipe, l.grade)
+        })
+    }
+
+    fileprivate var lookName: String? { look(currentLookID).name }
+}
+
+// MARK: - Top bar
+
+private struct TopBar: View {
+    @EnvironmentObject private var camera: CameraController
+    @Binding var showGrid: Bool
+    @Binding var showLUTManager: Bool
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Menu {
+                Picker("RAW format", selection: $camera.rawMode) {
+                    Text("ProRAW · 48 MP").tag(RawMode.proRAW)
+                    Text("Sensor RAW · 12 MP · fast, less range").tag(RawMode.bayer)
+                }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(camera.rawMode == .proRAW ? "PRORAW" : "RAW")
+                        .font(.system(size: 11, weight: .semibold)).tracking(1.5)
+                        .foregroundStyle(Theme.text)
+                    Text(camera.rawMode == .proRAW ? "48 MP" : "12 MP")
+                        .font(.system(size: 11)).tracking(0.9)
+                        .foregroundStyle(Theme.secondary)
+                }
+                .frame(height: 44)
+            }
+
+            Rectangle().fill(Theme.border).frame(width: 1, height: 12)
+
+            Menu {
+                Picker("Save", selection: $camera.saveMode) {
+                    ForEach(SaveMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                Picker("HEIC size", selection: $camera.heicSize) {
+                    ForEach(HeicSize.allCases) { Text("HEIC \($0.rawValue)").tag($0) }
+                }
+            } label: {
+                Text(camera.saveMode.rawValue.uppercased())
+                    .font(.system(size: 11)).tracking(0.9)
+                    .foregroundStyle(Theme.secondary)
+                    .frame(height: 44)
+            }
+
+            Spacer()
+
+            Button { camera.toggleFront() } label: {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 16, weight: .light))
+                    .foregroundStyle(camera.isFront ? Theme.accent : Color(hex: 0xBDBDBD))
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(camera.isFront ? "Switch to back camera" : "Switch to selfie camera")
+
+            Menu {
+                Button { showLUTManager = true } label: {
+                    Label("Look Manager…", systemImage: "square.stack.3d.up")
+                }
+                Toggle("Grid", isOn: $showGrid)
+                Section("Preview match · learned from \(camera.matchShots) shots") {
+                    Button("Reset preview match", role: .destructive) { camera.resetMatch() }
+                }
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 16, weight: .light))
+                    .foregroundStyle(Color(hex: 0xBDBDBD))
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Settings")
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 8)
+        .frame(height: 44)
+    }
+}
+
+// MARK: - Viewfinder overlays
+
+private struct ViewfinderOverlay: View {
+    @EnvironmentObject private var camera: CameraController
+    let showGrid: Bool
+    let lutName: String?
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                if showGrid {
+                    Path { p in
+                        for i in 1...2 {
+                            let x = geo.size.width * CGFloat(i) / 3
+                            let y = geo.size.height * CGFloat(i) / 3
+                            p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: geo.size.height))
+                            p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: geo.size.width, y: y))
+                        }
+                    }
+                    .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                }
+
+                VStack {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            CapsLabel(text: lutName.map { "LIVE · \($0.uppercased())" } ?? "LIVE",
+                                      color: Theme.text.opacity(0.85), size: 10)
+                                .shadow(color: .black.opacity(0.4), radius: 2)
+                            if !(camera.isoAuto && camera.shutterAuto) {
+                                ExposureMeter(offset: camera.meterOffset)
+                            }
+                        }
+                        Spacer()
+                        Histogram(bins: camera.histogram)
+                            .frame(width: 84, height: 34)
+                    }
+                    Spacer()
+                }
+                .padding(14)
+            }
+        }
+    }
+}
+
+private struct Histogram: View {
+    let bins: [Float]
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 1) {
+            ForEach(Array(bins.enumerated()), id: \.offset) { _, v in
+                Rectangle()
+                    .fill(Theme.text.opacity(0.7))
+                    .frame(height: max(1, CGFloat(v) * 26))
+            }
+        }
+        .padding(4)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .background(Color.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 3))
+        .opacity(bins.isEmpty ? 0 : 1)
+    }
+}
+
+private struct ExposureMeter: View {
+    let offset: Float
+    var body: some View {
+        let idx = Int((offset * 3).rounded()).clamped(to: -6...6) + 6
+        HStack(alignment: .bottom, spacing: 5) {
+            ForEach(0..<13, id: \.self) { i in
+                Rectangle()
+                    .fill(i == idx ? Theme.accent : Theme.text.opacity(0.75))
+                    .frame(width: 1, height: i == idx ? 12 : (i == 6 ? 9 : 5))
+            }
+        }
+        .accessibilityLabel(String(format: "Exposure %+.1f stops", offset))
+    }
+}
+
+private struct FocusBracket: View {
+    var ev: Float = 0
+    var showEV = false
+    var focusing = false
+
+    var body: some View {
+        ZStack {
+            if showEV {
+                HStack(spacing: 6) {
+                    Image(systemName: "sun.max").font(.system(size: 11, weight: .light))
+                    Text(String(format: "%+.1f", ev))
+                        .font(.system(size: 12, weight: .light).monospacedDigit())
+                }
+                .foregroundStyle(Theme.accent)
+                .shadow(color: .black.opacity(0.5), radius: 2)
+                .offset(x: 62)
+            }
+            ForEach(0..<4, id: \.self) { i in
+                Path { p in
+                    p.move(to: CGPoint(x: 0, y: 12)); p.addLine(to: .zero); p.addLine(to: CGPoint(x: 12, y: 0))
+                }
+                .stroke(focusing ? Theme.text : Theme.accent, lineWidth: 1)
+                .frame(width: 12, height: 12)
+                .rotationEffect(.degrees(Double(i) * 90))
+                .offset(x: i == 1 || i == 2 ? 26 : -26, y: i >= 2 ? 26 : -26)
+            }
+        }
+        .frame(width: 64, height: 64)
+    }
+}
+
+// MARK: - Info strip (ISO · SHUTTER · WB · FOCUS · EV)
+
+private struct InfoStrip: View {
+    @EnvironmentObject private var camera: CameraController
+    @Binding var active: Param?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Param.allCases) { p in
+                let manual = !camera.isAuto(p)
+                Button {
+                    active = active == p ? nil : p
+                } label: {
+                    VStack(spacing: 5) {
+                        HStack(spacing: 4) {
+                            CapsLabel(text: p.title)
+                            Circle().fill(manual ? Theme.accent : Color.clear).frame(width: 4, height: 4)
+                        }
+                        Text(camera.valueLabel(p))
+                            .font(.system(size: 17, weight: .light).monospacedDigit())
+                            .foregroundStyle(manual ? Theme.text : Theme.muted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(active == p ? Theme.surface : Color.clear)
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(active == p ? Theme.accent : Color.clear).frame(height: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(height: 64)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+}
+
+// MARK: - Dial for the active setting
+
+private struct ParamDial: View {
+    @EnvironmentObject private var camera: CameraController
+    let param: Param
+    @State private var dragStart: Double?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button { camera.setAuto(param) } label: {
+                Text(param == .ev ? "0" : "AUTO")
+                    .font(.system(size: 10, weight: .semibold)).tracking(1.4)
+                    .foregroundStyle(camera.isAuto(param) ? Theme.bg : Color(hex: 0xBDBDBD))
+                    .padding(.horizontal, 12).frame(height: 30)
+                    .background(camera.isAuto(param) ? Theme.accent : Color.clear, in: Capsule())
+                    .overlay(Capsule().stroke(camera.isAuto(param) ? Color.clear : Color(hex: 0x333333)))
+            }
+            .buttonStyle(.plain)
+
+            Button { camera.step(param, -1) } label: {
+                Image(systemName: "chevron.left").font(.system(size: 13, weight: .light))
+                    .frame(width: 36, height: 44)
+            }
+            .foregroundStyle(Theme.secondary)
+
+            VStack(spacing: 10) {
+                Text(camera.valueLabel(param))
+                    .font(.system(size: 22, weight: .light).monospacedDigit())
+                    .foregroundStyle(Theme.text)
+                HStack(alignment: .top, spacing: 5) {
+                    ForEach(0..<33, id: \.self) { i in
+                        Rectangle()
+                            .fill(i == 16 ? Theme.accent : (i % 4 == 0 ? Color(hex: 0x6A6A6A) : Color(hex: 0x3A3A3A)))
+                            .frame(width: 1, height: i == 16 ? 14 : (i % 4 == 0 ? 9 : 5))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { g in
+                        if dragStart == nil { dragStart = camera.normalized(param) }
+                        let t = (dragStart ?? 0) - Double(g.translation.width) / 360
+                        camera.setNormalized(param, t.clamped(to: 0...1))
+                    }
+                    .onEnded { _ in dragStart = nil }
+            )
+
+            Button { camera.step(param, +1) } label: {
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .light))
+                    .frame(width: 36, height: 44)
+            }
+            .foregroundStyle(Theme.secondary)
+        }
+        .padding(.horizontal, 12)
+    }
+}
+
+// MARK: - Lenses
+
+private struct LensRow: View {
+    @EnvironmentObject private var camera: CameraController
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(camera.lenses) { lens in
+                let selected = lens.id == camera.currentLensID
+                Button { camera.selectLens(lens.id) } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 1) {
+                        Text("\(lens.focal)")
+                            .font(.system(size: 14, weight: selected ? .medium : .regular).monospacedDigit())
+                        if selected {
+                            Text("MM").font(.system(size: 8, weight: .semibold)).tracking(0.8)
+                        }
+                    }
+                    .foregroundStyle(selected ? Theme.text : Theme.secondary)
+                    .frame(minWidth: 46, minHeight: 36)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(lens.focal) millimetre")
+            }
+        }
+        .padding(.horizontal, 6)
+        .background(Color.black.opacity(0.45), in: Capsule())
+    }
+}
+
+// MARK: - Bottom bar
+
+private struct BottomBar: View {
+    @EnvironmentObject private var camera: CameraController
+    @EnvironmentObject private var luts: LUTStore
+    @EnvironmentObject private var gallery: GalleryModel
+    @Binding var showStrip: Bool
+    @Binding var showLatest: Bool
+    @Binding var showGallery: Bool
+    let lookName: String?
+
+    var body: some View {
+        HStack {
+            Button {
+                gallery.reload()
+                if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
+            } label: {
+                ZStack {
+                    if let thumb = camera.lastThumbnail {
+                        Image(uiImage: thumb).resizable().scaledToFill()
+                    } else if let first = gallery.assets.first {
+                        AssetThumbnail(asset: first, showBadges: false)
+                    } else {
+                        Theme.surface
+                    }
+                    if camera.processingCount > 0 {
+                        Color.black.opacity(0.45)
+                        ProgressView().tint(Theme.text).scaleEffect(0.8)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .accessibilityLabel("Open gallery")
+
+            Spacer()
+
+            Button { camera.capture() } label: {
+                ZStack {
+                    Circle().stroke(Theme.text, lineWidth: 1.5).frame(width: 78, height: 78)
+                    Circle().fill(Theme.accent).frame(width: 62, height: 62)
+                }
+            }
+            .accessibilityLabel("Take photo")
+
+            Spacer()
+
+            Button { showStrip.toggle() } label: {
+                VStack(spacing: 3) {
+                    CapsLabel(text: "LOOK")
+                    Text(lookName?.uppercased() ?? "NONE")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(showStrip ? Theme.accent : Theme.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                }
+                .frame(width: 72, height: 48)
+            }
+            .accessibilityLabel(showStrip ? "Hide looks" : "Show looks")
+        }
+        .padding(.horizontal, 26)
+        .padding(.bottom, 10)
+    }
+}

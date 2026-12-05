@@ -1,0 +1,24 @@
+# Pushing a change inside shaicam/ builds ShaiCam and sends it to TestFlight.
+# Also runs from the Actions tab ("Run workflow"); untick "upload" for a compile check only.
+name: ShaiCam → TestFlight
+on:
+  push:
+    branches: [main]
+    paths: ['shaicam/**', '!shaicam/**/*.md', '!shaicam/*.command']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to TestFlight
+        type: boolean
+        default: true
+concurrency:
+  group: shaicam
+  cancel-in-progress: true
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      folder: shaicam
+      project: ShaiCam
+      upload: ${{ github.event_name == 'push' || inputs.upload }}
+    secrets: inherit
