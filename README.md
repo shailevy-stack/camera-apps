@@ -25,7 +25,8 @@ appears in the TestFlight app on the iPhone. The Mac at home can be off.
 | `ASC_KEY_ID` | Key ID of the App Store Connect API key (Admin role) |
 | `ASC_ISSUER_ID` | Issuer ID shown above the keys list |
 | `ASC_KEY_P8` | Full text of the downloaded `AuthKey_XXXX.p8` file, including the BEGIN/END lines |
-| `TEAM_ID` | 10-character Team ID of the paid developer membership |
+
+Team ID `6WF3NGGX23` is set in the workflow and in both `project.yml` files (not a secret).
 
 ## At the Mac
 

@@ -11,7 +11,6 @@ on:
       ASC_KEY_ID:    { required: true }
       ASC_ISSUER_ID: { required: true }
       ASC_KEY_P8:    { required: true }
-      TEAM_ID:       { required: true }
 
 jobs:
   testflight:
@@ -50,7 +49,7 @@ jobs:
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEAM_ID: ${{ secrets.TEAM_ID }}
+          TEAM_ID: 6WF3NGGX23
         run: |
           pip3 install --quiet --break-system-packages pyjwt cryptography 2>/dev/null || pip3 install --quiet pyjwt cryptography
           python3 - <<'PY'
@@ -79,7 +78,7 @@ jobs:
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEAM_ID: ${{ secrets.TEAM_ID }}
+          TEAM_ID: 6WF3NGGX23
         run: |
           BUILD=$(TZ=Europe/Berlin date +%Y%m%d%H%M)
           echo "BUILD=$BUILD" >> "$GITHUB_ENV"
@@ -105,7 +104,7 @@ jobs:
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEAM_ID: ${{ secrets.TEAM_ID }}
+          TEAM_ID: 6WF3NGGX23
         run: |
           cat > $RUNNER_TEMP/ExportOptions.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
