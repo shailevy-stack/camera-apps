@@ -1,5 +1,7 @@
-# Shared build: generates the Xcode project, archives it in Release with cloud signing
-# (App Store Connect API key) and uploads it to TestFlight.
+# Shared build: generates the Xcode project, archives it in Release (unsigned) and uploads it to
+# TestFlight, signed at export with Apple's cloud-managed distribution certificate (App Store Connect
+# API key). Archiving unsigned matters: a signed archive on a fresh runner creates a new Apple
+# Development certificate every run, and the account hits Apple's certificate limit.
 name: build
 on:
   workflow_call:
@@ -85,9 +87,8 @@ jobs:
           set +e
           xcodebuild -project "${{ inputs.project }}.xcodeproj" -scheme "${{ inputs.project }}" \
             -configuration Release -destination "generic/platform=iOS" -archivePath "$ARCHIVE" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION=$BUILD \
+            DEVELOPMENT_TEAM="$TEAM_ID" CURRENT_PROJECT_VERSION=$BUILD \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             archive > $LOGS/archive.log 2>&1
           STATUS=$?
           {
