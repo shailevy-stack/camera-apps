@@ -30,6 +30,8 @@ targets:
       path: errorcam/Info.plist
       properties:
         CFBundleDisplayName: errorcam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         UIRequiresFullScreen: true
