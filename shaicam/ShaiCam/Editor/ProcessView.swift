@@ -21,6 +21,8 @@ struct ProcessView: View {
     @State private var askUpdateOrNew = false
     @State private var exporting = false
     @State private var toast: String?
+    /// In the Crop tab: showing the cropped result (CROP pressed) instead of the frame over the whole photo.
+    @State private var cropApplied = false
 
     enum Panel: String, CaseIterable, Identifiable {
         case profile = "PROFILE", light = "LIGHT", color = "COLOR", curve = "CURVE", split = "SPLIT TONE",
@@ -41,6 +43,7 @@ struct ProcessView: View {
         .onAppear(perform: load)
         .onChange(of: panel) { _, p in
             setTiles(p == .profile)
+            cropApplied = false
             engine.setCropEditing(p == .crop)
         }
         .onChange(of: recipe) { _, new in
@@ -140,7 +143,7 @@ struct ProcessView: View {
             Color.black
             EditorCanvas(renderer: engine.renderer)
                 .opacity(engine.ready ? 1 : 0)
-            if panel == .crop && engine.ready {
+            if panel == .crop && engine.ready && !cropApplied {
                 CropOverlay(crop: Binding(get: { recipe.crop ?? .full },
                                           set: { recipe.crop = $0.isFull ? nil : $0 }),
                             ratio: cropRatio, imageSize: shownSize)
@@ -354,6 +357,13 @@ struct ProcessView: View {
         return rotated == a
     }
 
+    /// Back to the frame over the whole photo (after CROP showed the result).
+    private func editCrop() {
+        guard cropApplied else { return }
+        cropApplied = false
+        engine.setCropEditing(true)
+    }
+
     private func setAspect(_ a: String?) {
         recipe.cropAspect = a
         guard let ratio = cropRatio else { return }
@@ -367,7 +377,7 @@ struct ProcessView: View {
                 HStack(spacing: 8) {
                     ForEach(Self.cropRatios, id: \.self) { a in
                         let selected = aspectSelected(a)
-                        Button { setAspect(a == "FREE" ? nil : a) } label: {
+                        Button { editCrop(); setAspect(a == "FREE" ? nil : a) } label: {
                             Text(a).font(.system(size: 10, weight: .semibold)).tracking(1)
                                 .foregroundStyle(selected ? Theme.bg : Theme.text)
                                 .padding(.horizontal, 10).frame(height: 30)
@@ -379,24 +389,34 @@ struct ProcessView: View {
                 }
                 .padding(.horizontal, 18)
             }
-            HStack(spacing: 16) {
-                Button { recipe.rotateClockwise() } label: {
-                    Label("ROTATE", systemImage: "rotate.right").font(.system(size: 11, weight: .medium))
+            HStack(spacing: 12) {
+                Button { editCrop(); recipe.rotateClockwise() } label: {
+                    Label("ROTATE", systemImage: "rotate.right").font(.system(size: 10, weight: .medium))
                 }
-                Button { recipe.mirror() } label: {
+                Button { editCrop(); recipe.mirror() } label: {
                     Label("MIRROR", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                 }
                 Button {
                     // portrait ⇄ landscape for the locked ratio
                     guard let a = recipe.cropAspect, a.contains(":") else { return }
+                    editCrop()
                     setAspect(a.split(separator: ":").reversed().joined(separator: ":"))
                 } label: {
-                    Label("FRAME", systemImage: "rectangle.portrait.rotate").font(.system(size: 11, weight: .medium))
+                    Label("FRAME", systemImage: "rectangle.portrait.rotate").font(.system(size: 10, weight: .medium))
                 }
                 .disabled(!(recipe.cropAspect?.contains(":") ?? false) || recipe.cropAspect == "1:1")
                 Spacer()
+                // Show the cropped picture (and back to the frame).
                 Button {
+                    cropApplied.toggle()
+                    engine.setCropEditing(!cropApplied)
+                } label: {
+                    Text(cropApplied ? "EDIT" : "CROP").font(.system(size: 11, weight: .semibold)).tracking(1)
+                        .foregroundStyle(Theme.accent)
+                }
+                Button {
+                    editCrop()
                     recipe.crop = nil; recipe.cropAspect = nil; recipe.rotation = 0; recipe.mirrored = false
                 } label: {
                     Text("RESET").font(.system(size: 11, weight: .medium)).tracking(1)
