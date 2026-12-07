@@ -13,6 +13,8 @@ struct CameraView: View {
     @StateObject private var strip = LUTStripModel()
     @State private var showGallery = false
     @State private var showLatest = false
+    /// The multiple-exposure panel has the lower screen.
+    @State private var showMulti = false
     @State private var focusMark: CGPoint?
     @State private var evDragStart: Float?
     @State private var markTick = 0
@@ -24,6 +26,7 @@ struct CameraView: View {
 
             VStack(spacing: 0) {
                 TopBar(showGrid: $showGrid, showLUTManager: $showLUTs)
+                    .overlay { if showMulti { closeCatcher } }
 
                 ZStack {
                     PreviewView(renderer: camera.renderer, onTap: { imagePoint, viewPoint in
@@ -57,12 +60,13 @@ struct CameraView: View {
                         }
                     }
                     if camera.shutterBlink { Color.black }
+                    if showMulti { closeCatcher }               // a tap anywhere else closes MULTI
                 }
                 .frame(maxWidth: .infinity)
                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
                 .overlay(alignment: .bottom) {
                     if let p = activeParam {
-                        ParamDial(param: p)
+                        ParamDial(param: p, close: { activeParam = nil })
                             .frame(height: 88)
                             .background(Color.black.opacity(0.62))
                             .transition(.opacity)
@@ -75,18 +79,40 @@ struct CameraView: View {
                 .clipped()
                 .layoutPriority(1)
 
-                if showStrip {
-                    LUTStrip(model: strip, items: lookItems, selectedID: currentLookID, onSelect: { id in
-                        edits.selectedLook = id
-                    }, onStrength: { id, v in edits.setStrength(id, v) })
-                        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
-                        .transition(.opacity)
-                } else {
-                    InfoStrip(active: $activeParam)
-                }
+                ZStack {
+                    if showMulti {
+                        // The lower screen clears and the multiple-exposure panel comes up in its place.
+                        MultiPanel(close: { showMulti = false })
+                            .transition(.asymmetric(
+                                insertion: .move(edge: .bottom).combined(with: .opacity)
+                                    .animation(.easeOut(duration: 0.28).delay(0.12)),
+                                removal: .move(edge: .bottom).combined(with: .opacity)
+                                    .animation(.easeIn(duration: 0.16))))
+                    } else {
+                        VStack(spacing: 0) {
+                            if showStrip {
+                                LUTStrip(model: strip, items: lookItems, selectedID: currentLookID, onSelect: { id in
+                                    edits.selectedLook = id
+                                }, onStrength: { id, v in edits.setStrength(id, v) })
+                                    .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+                                    .transition(.opacity)
+                            } else {
+                                InfoStrip(active: $activeParam)
+                            }
 
-                BottomBar(showStrip: $showStrip, showLatest: $showLatest, showGallery: $showGallery, lookName: lookName)
-                    .frame(minHeight: 92, maxHeight: .infinity)
+                            BottomBar(showStrip: $showStrip, showLatest: $showLatest, showGallery: $showGallery,
+                                      showMulti: $showMulti, lookName: lookName)
+                                .frame(minHeight: 92, maxHeight: .infinity)
+                        }
+                        .transition(.asymmetric(
+                            insertion: .offset(y: 40).combined(with: .opacity)
+                                .animation(.easeOut(duration: 0.25).delay(0.1)),
+                            removal: .offset(y: 60).combined(with: .opacity)
+                                .animation(.easeIn(duration: 0.16))))
+                    }
+                }
+                .frame(minHeight: 156, maxHeight: .infinity, alignment: .top)
+                .clipped()
             }
 
             if let message = camera.errorMessage {
@@ -108,6 +134,10 @@ struct CameraView: View {
         .preferredColorScheme(.dark)
         .animation(.easeOut(duration: 0.15), value: activeParam)
         .animation(.easeOut(duration: 0.15), value: showStrip)
+        .animation(.easeInOut(duration: 0.28), value: showMulti)
+        .onChange(of: showMulti) { _, open in
+            if open { activeParam = nil; showStrip = false }
+        }
         .onChange(of: showStrip) { _, open in
             if open {
                 activeParam = nil
@@ -119,7 +149,7 @@ struct CameraView: View {
                 strip.clear()
             }
         }
-        .onChange(of: activeParam) { _, p in if p != nil { showStrip = false } }
+        .onChange(of: activeParam) { _, p in if p != nil { showStrip = false; showMulti = false } }
         .onChange(of: showLatest || showGallery) { _, away in
             if away {
                 Task {
@@ -189,6 +219,13 @@ private struct LatestPhotoFlow: View {
 }
 
 extension CameraView {
+    /// Covers the rest of the screen while the MULTI panel is open: a tap closes it (and does nothing else).
+    fileprivate var closeCatcher: some View {
+        Color.black.opacity(0.001)
+            .contentShape(Rectangle())
+            .onTapGesture { showMulti = false }
+    }
+
     fileprivate var backToCamera: () -> Void {
         { showLatest = false; showGallery = false; showLUTs = false }
     }
@@ -303,32 +340,6 @@ private struct TopBar: View {
                     .frame(height: 44)
             }
 
-            Rectangle().fill(Theme.border).frame(width: 1, height: 12)
-
-            // Multiple exposure: frames, interval, blend.
-            Menu {
-                Picker("Exposures", selection: $camera.multiCount) {
-                    Text("Off · single shot").tag(1)
-                    ForEach(2...5, id: \.self) { n in Text("\(n) exposures").tag(n) }
-                }
-                Picker("Interval", selection: $camera.multiInterval) {
-                    ForEach([0.1, 0.2, 0.3, 0.5, 0.75, 1.0], id: \.self) { v in
-                        Text(String(format: "%.2g s apart", v)).tag(v)
-                    }
-                }
-                Picker("Blend", selection: $camera.multiBlend) {
-                    ForEach(MultiBlend.allCases) { b in Text(b.label).tag(b) }
-                }
-            } label: {
-                Text(camera.multiCount > 1
-                     ? "×\(camera.multiCount) · " + String(format: "%.2gS", camera.multiInterval)
-                     : "MULTI")
-                    .font(.system(size: 11, weight: camera.multiCount > 1 ? .semibold : .regular)).tracking(0.9)
-                    .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
-                    .frame(height: 44)
-            }
-            .accessibilityLabel("Multiple exposure")
-
             Spacer()
 
             Button { camera.toggleFront() } label: {
@@ -344,6 +355,10 @@ private struct TopBar: View {
                     Label("Look Manager…", systemImage: "square.stack.3d.up")
                 }
                 Toggle("Grid", isOn: $showGrid)
+                Picker("Multiple exposure blend", selection: $camera.multiBlend) {
+                    ForEach(MultiBlend.allCases) { b in Text(b.label).tag(b) }
+                }
+                .pickerStyle(.menu)
                 Section("Preview match · learned from \(camera.matchShots) shots") {
                     Button("Reset preview match", role: .destructive) { camera.resetMatch() }
                 }
@@ -511,11 +526,13 @@ private struct InfoStrip: View {
 private struct ParamDial: View {
     @EnvironmentObject private var camera: CameraController
     let param: Param
+    /// AUTO (or 0 for EV) also closes the dial.
+    var close: () -> Void = {}
     @State private var dragStart: Double?
 
     var body: some View {
         HStack(spacing: 8) {
-            Button { camera.setAuto(param) } label: {
+            Button { camera.setAuto(param); close() } label: {
                 Text(param == .ev ? "0" : "AUTO")
                     .font(.system(size: 10, weight: .semibold)).tracking(1.4)
                     .foregroundStyle(camera.isAuto(param) ? Theme.bg : Color(hex: 0xBDBDBD))
@@ -603,10 +620,26 @@ private struct BottomBar: View {
     @Binding var showStrip: Bool
     @Binding var showLatest: Bool
     @Binding var showGallery: Bool
+    @Binding var showMulti: Bool
     let lookName: String?
 
     var body: some View {
-        HStack {
+        ZStack {
+            // The shutter stays in the middle; library on the left, MULTI and LOOK on the right.
+            Button { camera.capture() } label: {
+                ZStack {
+                    Circle().stroke(Theme.text, lineWidth: 1.5).frame(width: 70, height: 70)
+                    Circle().fill(Theme.accent).frame(width: 56, height: 56)
+                    if camera.multiCount > 1 {                // multiple exposure armed
+                        Text("×\(camera.multiCount)")
+                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Theme.bg)
+                    }
+                }
+            }
+            .accessibilityLabel(camera.multiCount > 1 ? "Take multiple exposure" : "Take photo")
+
+            HStack(spacing: 0) {
             Button {
                 gallery.reload()
                 if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
@@ -631,20 +664,16 @@ private struct BottomBar: View {
 
             Spacer()
 
-            Button { camera.capture() } label: {
-                ZStack {
-                    Circle().stroke(Theme.text, lineWidth: 1.5).frame(width: 78, height: 78)
-                    Circle().fill(Theme.accent).frame(width: 62, height: 62)
-                    if camera.multiCount > 1 {                // multiple exposure armed
-                        Text("×\(camera.multiCount)")
-                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.bg)
-                    }
+            Button { showMulti = true } label: {
+                VStack(spacing: 3) {
+                    CapsLabel(text: "MULTI")
+                    Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
                 }
+                .frame(width: 48, height: 48)
             }
-            .accessibilityLabel("Take photo")
-
-            Spacer()
+            .accessibilityLabel("Multiple exposure")
 
             Button { showStrip.toggle() } label: {
                 VStack(spacing: 3) {
@@ -655,11 +684,72 @@ private struct BottomBar: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
                 }
-                .frame(width: 72, height: 48)
+                .frame(width: 64, height: 48)
             }
             .accessibilityLabel(showStrip ? "Hide looks" : "Show looks")
+            }
         }
-        .padding(.horizontal, 26)
+        .padding(.horizontal, 22)
         .padding(.bottom, 10)
+    }
+}
+
+// MARK: - Multiple exposure panel
+
+/// Takes the lower screen: exposures on top, interval below. Closes with ✕ or a tap elsewhere.
+private struct MultiPanel: View {
+    @EnvironmentObject private var camera: CameraController
+    let close: () -> Void
+    private static let intervals: [Double] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0]
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                CapsLabel(text: "MULTI")
+                Spacer()
+                Button(action: close) {
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .light))
+                        .frame(width: 44, height: 36)
+                }
+                .foregroundStyle(Theme.text)
+                .accessibilityLabel("Close")
+            }
+
+            HStack(spacing: 8) {
+                ForEach(1...5, id: \.self) { n in
+                    chip(n == 1 ? "OFF" : "×\(n)", selected: camera.multiCount == n) { camera.multiCount = n }
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(Self.intervals, id: \.self) { v in
+                    chip(String(format: "%.2g", v), selected: abs(camera.multiInterval - v) < 0.001) {
+                        camera.multiInterval = v
+                    }
+                }
+                CapsLabel(text: "SEC")
+            }
+            .opacity(camera.multiCount > 1 ? 1 : 0.35)
+            .disabled(camera.multiCount == 1)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 8)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Theme.bg)
+    }
+
+    private func chip(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(.system(size: 13, weight: selected ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(selected ? Theme.bg : Theme.text)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(selected ? Theme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(selected ? Color.clear : Theme.border))
+        }
+        .buttonStyle(.plain)
     }
 }
