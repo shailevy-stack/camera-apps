@@ -11,10 +11,15 @@ import CoreImage.CIFilterBuiltins
 ///   (this carries brightness, contrast, black level and colour balance);
 /// - one saturation factor from the average colourfulness of both.
 /// Quantiles from each shot are averaged, with older shots fading out.
+///
+/// Overall brightness is NOT learned: the photo's exposure is anchored to the live view's metering
+/// at the shutter press, so the viewfinder keeps the camera's own brightness. Before learning, the
+/// developed photo is scaled (linear light) so its median brightness equals the live frame's — the
+/// match then only carries contrast, tone shape and colour, and can't drift darker shot after shot.
 final class PreviewMatcher {
     static let quantiles = 33
     private static let decay: Float = 0.85
-    private static let version = "v10"  // v10: ProRAW exposure anchored to the live view (no Smart HDR)
+    private static let version = "v11"  // v11: learns tone shape and colour only, never overall brightness
 
     let key: String
     private(set) var shots: Int
@@ -37,7 +42,13 @@ final class PreviewMatcher {
     }
 
     /// `previewPixels` and `targetPixels`: RGBA Float32, sRGB-encoded. Sizes may differ.
-    func add(preview previewPixels: [Float], target targetPixels: [Float]) {
+    func add(preview previewPixels: [Float], target rawTarget: [Float]) {
+        let pMid = MatchSampler.midtone(previewPixels) ?? 0, tMid = MatchSampler.midtone(rawTarget) ?? 0
+        let targetPixels = Self.matchingBrightness(rawTarget, from: tMid, to: pMid)
+        let gapEV: Double = log2(Double(max(Self.lin(pMid), 1e-4) / max(Self.lin(tMid), 1e-4)))
+        MatchDebug.log("\(key) shot \(shots + 1)  live mid " + String(format: "%.3f", Double(pMid))
+                       + "  photo mid " + String(format: "%.3f", Double(tMid))
+                       + "  gap " + String(format: "%+.2f", gapEV) + " EV (not learned)")
         guard let qp = Self.channelQuantiles(previewPixels), let qt = Self.channelQuantiles(targetPixels) else { return }
         // Colourfulness: mean (max − min) of each image, after mapping the preview through the new curves.
         let satP = Self.meanChroma(previewPixels, curves: (qp, qt))
@@ -89,6 +100,23 @@ final class PreviewMatcher {
     }
 
     // MARK: - Maths
+
+    static func lin(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+    static func enc(_ v: Float) -> Float { v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055 }
+
+    /// The sample scaled in linear light so its median (sRGB-encoded luma) moves from `from` to `to`.
+    private static func matchingBrightness(_ px: [Float], from: Float, to: Float) -> [Float] {
+        guard from > 0.01, to > 0.01 else { return px }
+        let gain = min(max(lin(to) / lin(from), 0.125), 8)
+        guard abs(gain - 1) > 0.005 else { return px }
+        var out = px
+        var i = 0
+        while i + 3 < out.count {
+            for c in 0..<3 { out[i + c] = min(enc(lin(max(out[i + c], 0)) * gain), 1) }
+            i += 4
+        }
+        return out
+    }
 
     /// Piecewise-linear, monotone map from preview quantiles to target quantiles.
     private static func curve(_ x: Float, channel c: Int, _ p: [Float], _ t: [Float]) -> Float {
@@ -219,6 +247,16 @@ enum MatchDebug {
             .transformed(by: CGAffineTransform(scaleX: s, y: s))
         try? context.writePNGRepresentation(of: small, to: folder.appendingPathComponent(name + ".png"),
                                             format: .RGBA8, colorSpace: srgb)
+    }
+
+    /// One line per shot in Documents/Debug/match-log.txt (visible in the Files app), last ~400 lines.
+    static func log(_ line: String) {
+        let url = folder.appendingPathComponent("match-log.txt")
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        lines.append(stamp + "  " + line)
+        if lines.count > 400 { lines.removeFirst(lines.count - 400) }
+        try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
     static func writeText(_ text: String, name: String) {
