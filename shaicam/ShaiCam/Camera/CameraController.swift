@@ -769,12 +769,11 @@ final class CameraController: NSObject, ObservableObject {
             var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
                                          crop: currentZoom, mirror: device?.position == .front)
             options.recipe = recipe
-            // Sensor RAW has no Apple rendering to follow: expose it to the camera's metering
-            // (the live view). ProRAW keeps Apple's own rendering, as Lightroom shows it.
-            if mode == .bayer {
-                options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
-                options.recoverHighlights = true
-            }
+            // Expose the develop to the camera's metering (the live view), for both RAW kinds:
+            // sensor RAW has no Apple rendering, and ProRAW's rendering relies on Smart HDR (off by
+            // default), without which it comes out about as dark as Apple exposed it for the highlights.
+            options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
+            options.recoverHighlights = true
             let previewPortrait = videoQueue.sync { (lastFrame?.extent.height ?? 0) >= (lastFrame?.extent.width ?? 1) }
             let id = settings.uniqueID
             let processor = PhotoCaptureProcessor(
@@ -789,10 +788,14 @@ final class CameraController: NSObject, ObservableObject {
                     guard basePortrait == previewPortrait else { return }   // held sideways: skip
                     self.matchQueue.async { self.learn(key: key, preview: previewSample, developed: base) }
                 },
-                rawSaved: { [weak self] assetID, preview in
+                rawSaved: { [weak self] assetID, out in
                     // The DNG keeps the whole sensor; the 48 / 200 mm framing travels with it as a crop,
-                    // so Process, export and the library show the photo as it was shot.
+                    // and the exposure anchor as the as-shot exposure, so Process, export and the library
+                    // show the photo as it was shot.
                     var saved = recipe
+                    let preview = out?.preview
+                    saved.baseExposure = out?.anchorEV ?? 0
+                    saved.baseHighlights = out?.recoveredHighlights == true ? RawDeveloper.recoveryHighlights : 0
                     if zoom > 1.001 {
                         let f = Double(1 / zoom)
                         saved.crop = CropRect(x: (1 - f) / 2, y: (1 - f) / 2, w: f, h: f)

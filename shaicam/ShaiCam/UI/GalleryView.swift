@@ -227,8 +227,9 @@ struct AssetPager: View {
                             Image(systemName: "slider.horizontal.below.rectangle")
                                 .font(.system(size: 19, weight: .light))
                             let r = edits.recipe(for: a.localIdentifier)
-                            CapsLabel(text: (r?.lookName ?? (r != nil ? "EDITED" : "PROCESS")).uppercased(),
-                                      color: r != nil ? Theme.accent : Theme.secondary, size: 7)
+                            let edited = r.map { !$0.isNeutral } ?? false
+                            CapsLabel(text: (r?.lookName ?? (edited ? "EDITED" : "PROCESS")).uppercased(),
+                                      color: edited ? Theme.accent : Theme.secondary, size: 7)
                                 .lineLimit(1)
                         }
                         .frame(width: 56, height: 48)

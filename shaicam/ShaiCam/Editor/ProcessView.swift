@@ -58,7 +58,7 @@ struct ProcessView: View {
             let id = asset.localIdentifier, r = recipe, store = edits
             store.save(r, for: id)
             engine.snapshotJPEG { data in
-                MainActor.assumeIsolated { if let data, !r.isNeutral { store.savePreview(data, for: id) } }
+                MainActor.assumeIsolated { if let data, !r.isNeutral || r.hasBase { store.savePreview(data, for: id) } }
             }
         }
         .confirmationDialog(basedOnPreset.map { "Save “\($0.name)”?" } ?? "Save preset",
@@ -484,7 +484,7 @@ struct ProcessView: View {
                     }
                 }
                 presetRow(title: "RESET ALL", subtitle: "Back to the photo as shot") {
-                    recipe = EditRecipe()
+                    recipe = recipe.asShotOnly
                 }
             }
             .padding(.vertical, 6)

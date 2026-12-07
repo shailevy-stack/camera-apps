@@ -61,7 +61,14 @@ enum RawDeveloper {
         var base: CIImage? = nil
         /// RAW-only shots: a screen-size JPEG of the photo with its look, for the in-app gallery.
         var preview: Data? = nil
+        /// The exposure (stops) the develop was anchored to, and whether highlights were recovered —
+        /// saved with the RAW so Process opens it the way it was shot.
+        var anchorEV: Double = 0
+        var recoveredHighlights = false
     }
+
+    /// Highlights pulled down by the shutter-press develop (added to the photo's Highlights).
+    static let recoveryHighlights: Double = -0.4
 
     /// Grade Apple's processed photo (HEIC from the camera).
     static func developProcessed(_ data: Data, metadata: [String: Any], options: DevelopOptions) -> Output? {
@@ -103,8 +110,9 @@ enum RawDeveloper {
         let nativeMP = Double(native.width * native.height) / 1_000_000
         let croppedMP = nativeMP / Double(c * c)
         // Anchor the develop's exposure to what the camera metered (the live view).
+        var anchorEV: Float = 0
         if let target = options.targetMidtone, target > 0.02 {
-            anchorExposure(raw, target: target, crop: c, native: native)
+            anchorEV = anchorExposure(raw, target: target, crop: c, native: native)
         }
 
         if thumbnailOnly {   // RAW only: just a screen-size preview with the look
@@ -119,15 +127,19 @@ enum RawDeveloper {
         var base = rollOffHighlights(cropped)
         if options.recoverHighlights { base = recoverHighlights(base) }
         var look = options.recipe
-        if options.recoverHighlights { look.highlights = max(-1, look.highlights - 0.4) }
+        if options.recoverHighlights { look.baseHighlights = recoveryHighlights }
         let noise = EditPipeline.noiseContext(raw, iso: EditPipeline.NoiseContext.iso(from: metadata))
         let image = EditPipeline.process(cropped, look, applier: options.grade.map { LUTApplier(grade: $0) }, noise: noise)
-        return finish(image, base: base, metadata: metadata, options: options, thumbnailOnly: thumbnailOnly)
+        var out = finish(image, base: base, metadata: metadata, options: options, thumbnailOnly: thumbnailOnly)
+        out?.anchorEV = Double(anchorEV)
+        out?.recoveredHighlights = options.recoverHighlights
+        return out
     }
 
     /// Two quick low-res passes: measure the developed midtone and set `raw.exposure`
     /// so it matches the live frame's midtone.
-    private static func anchorExposure(_ raw: CIRAWFilter, target: Float, crop c: CGFloat, native: CGSize) {
+    @discardableResult
+    private static func anchorExposure(_ raw: CIRAWFilter, target: Float, crop c: CGFloat, native: CGSize) -> Float {
         let longSide = max(native.width, native.height) / c
         raw.scaleFactor = Float(min(1, 256 / max(longSide, 1)))
         var ev: Float = 0
@@ -135,13 +147,14 @@ enum RawDeveloper {
             raw.exposure = ev
             guard let img = raw.outputImage,
                   let sample = MatchSampler.sample(crop(img, by: c)),
-                  let mid = MatchSampler.midtone(sample), mid > 0.005 else { return }
+                  let mid = MatchSampler.midtone(sample), mid > 0.005 else { raw.exposure = 0; raw.scaleFactor = 1; return 0 }
             let step = log2(srgbToLinear(target) / srgbToLinear(mid))
             ev = (ev + step).clamped(to: -3...3)
             if abs(step) < 0.05 { break }
         }
         raw.exposure = ev
         raw.scaleFactor = 1
+        return ev
     }
 
     private static func srgbToLinear(_ v: Float) -> Float {
@@ -234,7 +247,7 @@ enum RawDeveloper {
 
         let thumbnail = makeThumbnail(image)
         if thumbnailOnly {
-            let preview = (options.recipe.isNeutral && options.crop <= 1) ? nil : context.jpegRepresentation(
+            let preview = context.jpegRepresentation(
                 of: image, colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!,
                 options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85])
             return Output(heic: nil, thumbnail: thumbnail, base: base, preview: preview)

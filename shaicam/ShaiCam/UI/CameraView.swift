@@ -141,7 +141,7 @@ struct CameraView: View {
             applyLook()
             camera.onRawSaved = { [edits] id, recipe, preview in
                 MainActor.assumeIsolated {
-                    guard !recipe.isNeutral else { return }
+                    guard !recipe.isNeutral || recipe.hasBase else { return }
                     edits.save(recipe, for: id)
                     if let preview { edits.savePreview(preview, for: id) }
                 }

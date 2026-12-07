@@ -14,7 +14,7 @@ import CoreImage.CIFilterBuiltins
 final class PreviewMatcher {
     static let quantiles = 33
     private static let decay: Float = 0.85
-    private static let version = "v9"   // v9: develop without Smart HDR local tone mapping
+    private static let version = "v10"  // v10: ProRAW exposure anchored to the live view (no Smart HDR)
 
     let key: String
     private(set) var shots: Int

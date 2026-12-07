@@ -54,6 +54,11 @@ struct EditRecipe: Codable, Equatable {
     var mirrored: Bool = false
     /// The look (preset or LUT) a photo was shot with — for display only.
     var lookName: String? = nil
+    // As shot — set by the camera at the shutter press, not by a slider: the exposure the develop was
+    // anchored to (the live view's metering) and the highlight recovery it applied. Process starts from
+    // here, so the RAW opens looking like the photo that was taken. Never part of a preset.
+    var baseExposure: Double = 0               // stops
+    var baseHighlights: Double = 0             // added to Highlights
 
     static let neutral = EditRecipe()
 
@@ -62,10 +67,24 @@ struct EditRecipe: Codable, Equatable {
             || curveG != CurvePoint.identity || curveB != CurvePoint.identity
     }
 
+    /// No edit beyond how the photo was shot.
     var isNeutral: Bool {
         var a = self
         a.lookName = nil
+        a.baseExposure = 0
+        a.baseHighlights = 0
         return a == .neutral
+    }
+
+    /// Carries the camera's as-shot exposure / highlight settings.
+    var hasBase: Bool { baseExposure != 0 || baseHighlights != 0 }
+
+    /// The photo as shot: only the camera's own settings, no edit.
+    var asShotOnly: EditRecipe {
+        var r = EditRecipe()
+        r.baseExposure = baseExposure
+        r.baseHighlights = baseHighlights
+        return r
     }
 
     /// This photo's WB differs from as shot (absolute setting or a bias).
@@ -113,6 +132,8 @@ struct EditRecipe: Codable, Equatable {
         r.cropAspect = nil
         r.rotation = 0
         r.mirrored = false
+        r.baseExposure = 0
+        r.baseHighlights = 0
         r.noiseReduction = nil
         r.colorNoiseReduction = nil
         return r
@@ -197,6 +218,8 @@ extension EditRecipe {
         sharpRadius = v(.sharpRadius, d.sharpRadius)
         smartHDR = v(.smartHDR, d.smartHDR)
         rotation = v(.rotation, d.rotation)
+        baseExposure = v(.baseExposure, d.baseExposure)
+        baseHighlights = v(.baseHighlights, d.baseHighlights)
         mirrored = v(.mirrored, d.mirrored)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)) ?? nil
         cropAspect = (try? c.decodeIfPresent(String.self, forKey: .cropAspect)) ?? nil
@@ -402,7 +425,7 @@ final class EditStore: ObservableObject {
     }
 
     func save(_ recipe: EditRecipe, for assetID: String) {
-        if recipe.isNeutral {
+        if recipe.isNeutral && !recipe.hasBase {
             try? FileManager.default.removeItem(at: previewURL(for: assetID))
             try? FileManager.default.removeItem(at: url(for: assetID))
         } else if let data = try? JSONEncoder().encode(recipe) {

@@ -11,7 +11,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     private let developed: (UIImage?) -> Void
     private let calibrate: ((CIImage) -> Void)?
     /// Called with the new photo's identifier when a RAW was saved (to attach the look to it).
-    private let rawSaved: ((String, Data?) -> Void)?
+    private let rawSaved: ((String, RawDeveloper.Output?) -> Void)?
     private let completion: (Result<UIImage?, Error>) -> Void
 
     private var dng: Data?
@@ -24,7 +24,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
          willCapture: @escaping () -> Void,
          developed: @escaping (UIImage?) -> Void,
          calibrate: ((CIImage) -> Void)? = nil,
-         rawSaved: ((String, Data?) -> Void)? = nil,
+         rawSaved: ((String, RawDeveloper.Output?) -> Void)? = nil,
          completion: @escaping (Result<UIImage?, Error>) -> Void) {
         self.calibrate = calibrate
         self.rawSaved = rawSaved
@@ -79,7 +79,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
             Task {
                 do {
                     let id = try await PhotoSaver.save(dng: dng, graded: result?.heic, mode: saveMode)
-                    if saveMode != .gradedOnly, let id { rawSaved?(id, result?.preview) }
+                    if saveMode != .gradedOnly, let id { rawSaved?(id, result) }
                     completion(.success(nil))
                 } catch {
                     completion(.failure(error))

@@ -274,8 +274,11 @@ enum EditPipeline {
 
     /// Everything after the RAW develop. `peak` is the developed image's brightest value (before exposure),
     /// if already known. With `stopBeforeProfile`, returns the image the profile goes onto.
-    static func process(_ developed: CIImage, _ r: EditRecipe, applier: LUTApplier?, peak: Float? = nil,
+    static func process(_ developed: CIImage, _ recipe: EditRecipe, applier: LUTApplier?, peak: Float? = nil,
                         stopBeforeProfile: Bool = false, noise: NoiseContext? = nil) -> CIImage {
+        var r = recipe
+        r.highlights = max(-1, r.highlights + r.baseHighlights)     // the camera's highlight recovery
+        r.baseHighlights = 0
         var image = developed
         // Noise first: everything after (exposure, curves, the LUT, split toning) would amplify it.
         if let noise { image = denoise(image, r, noise) }
@@ -733,7 +736,8 @@ final class EditSource {
         if let raw {
             let wb = r.effectiveWB(asShotTemp: Double(asShot.temperature), asShotTint: Double(asShot.tint))
             raw.extendedDynamicRangeAmount = 1
-            if raw.exposure != 0 { raw.exposure = 0 }
+            let ev = Float(r.baseExposure)                               // the camera's exposure anchor
+            if raw.exposure != ev { raw.exposure = ev }
             let temp = Float(wb.temp), tint = Float(wb.tint)
             if raw.neutralTemperature != temp { raw.neutralTemperature = temp }
             if raw.neutralTint != tint { raw.neutralTint = tint }
@@ -843,7 +847,6 @@ final class ProcessEngine: ObservableObject {
                 let size = developed.extent.size
                 DispatchQueue.main.async { self.imageSize = size }
                 peak = RawDeveloper.measurePeak(developed)      // once, at load
-                originalImage = EditPipeline.process(developed, .neutral, applier: nil, peak: peak, noise: noise)
             }
             DispatchQueue.main.async {
                 self.sourceData = data
@@ -867,7 +870,9 @@ final class ProcessEngine: ObservableObject {
                 pending = nil
                 let r = job.0
                 guard let source, let developed = source.developed(r) else { break }
-                let before = EditPipeline.process(developed, r, applier: nil, peak: peak, stopBeforeProfile: true,
+                if r.asShotOnly != lastRecipe.asShotOnly { originalImage = nil }
+                let p = peak * Float(pow(2, r.baseExposure))      // peak was measured at the RAW's own exposure
+                let before = EditPipeline.process(developed, r, applier: nil, peak: p, stopBeforeProfile: true,
                                                   noise: source.noise)
                 var out = before
                 if let a = applier(for: job.1) { out = a.apply(out) }
@@ -898,6 +903,16 @@ final class ProcessEngine: ObservableObject {
     func setShowOriginal(_ on: Bool) {
         queue.async { [self] in
             showingOriginal = on
+            if on, originalImage == nil, let source {
+                // The photo as shot (the camera's exposure anchor, no edit). Develops with the as-shot
+                // settings; the next render puts the edit's own settings back on the RAW.
+                let base = lastRecipe.asShotOnly
+                if let d = source.developed(base) {
+                    originalImage = EditPipeline.process(d, base, applier: nil,
+                                                         peak: peak * Float(pow(2, base.baseExposure)), noise: source.noise)
+                        .cropped(to: d.extent)
+                }
+            }
             if on, let img = originalImage ?? editedImage { renderer.push(displayed(img)) }
             else if let img = editedImage { renderer.push(displayed(img)) }
         }
