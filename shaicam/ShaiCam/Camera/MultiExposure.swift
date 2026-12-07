@@ -106,7 +106,7 @@ final class MultiExposureCollector: NSObject, AVCapturePhotoCaptureDelegate {
             finished(.failure(err ?? CamError.developFailed))
             return
         }
-        let count = self.count, interval = self.interval, blend = self.blend, options = self.options, finished = self.finished
+        let wanted = self.count, interval = self.interval, blend = self.blend, options = self.options, finished = self.finished
         developQueue.async {
             // The gaps the camera actually managed (it can't always keep up with the schedule).
             let times = list.map(\.time)
@@ -115,7 +115,7 @@ final class MultiExposureCollector: NSObject, AVCapturePhotoCaptureDelegate {
             var note = "ShaiCam multiple exposure · \(list.count) × " + String(format: "%.2g s", interval)
                 + " · " + blend.rawValue
             if !gaps.isEmpty { note += " (actual gaps \(gapText) s)" }
-            if list.count < count { note += " · \(count - list.count) frame(s) missing" }
+            if list.count < wanted { note += " · \(wanted - list.count) frame(s) missing" }
             MatchDebug.log("multi " + note)
 
             guard let out = RawDeveloper.developMulti(dngs: list.map(\.dng), metadata: list[0].meta,
