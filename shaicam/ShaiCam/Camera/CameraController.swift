@@ -55,6 +55,19 @@ final class CameraController: NSObject, ObservableObject {
     /// Shots the current preview match has learned from.
     @Published private(set) var matchShots = 0
 
+    /// Multiple exposure: number of frames (1 = off), seconds between them, how they're combined.
+    @Published var multiCount: Int = max(1, min(5, UserDefaults.standard.integer(forKey: "multiCount"))) {
+        didSet { UserDefaults.standard.set(multiCount, forKey: "multiCount") }
+    }
+    @Published var multiInterval: Double = {
+        let v = UserDefaults.standard.double(forKey: "multiInterval")
+        return v > 0 ? v : 0.3
+    }() {
+        didSet { UserDefaults.standard.set(multiInterval, forKey: "multiInterval") }
+    }
+    @Published var multiBlend: MultiBlend = MultiBlend(rawValue: UserDefaults.standard.string(forKey: "multiBlend") ?? "") ?? .average {
+        didSet { UserDefaults.standard.set(multiBlend.rawValue, forKey: "multiBlend") }
+    }
     @Published var heicSize: HeicSize = HeicSize(rawValue: UserDefaults.standard.string(forKey: "heicSize") ?? "") ?? .mp24 {
         didSet { UserDefaults.standard.set(heicSize.rawValue, forKey: "heicSize") }
     }
@@ -123,6 +136,9 @@ final class CameraController: NSObject, ObservableObject {
     // matchQueue only
     private let matchQueue = DispatchQueue(label: "shaicam.match", qos: .utility)
     private var matchers: [String: PreviewMatcher] = [:]
+    /// sessionQueue: the multiple exposure being shot (one at a time), and the auto-exposure hold during it.
+    private var multiInFlight: MultiExposureCollector?
+    private var bursting = false
 
     /// main: crop factor of the selected lens (2 for 48 mm).
     private var currentZoomForUI: CGFloat {
@@ -542,7 +558,7 @@ final class CameraController: NSObject, ObservableObject {
     /// Shutter priority / ISO priority: nudge the auto half towards the meter target.
     private func semiAutoStep(_ d: AVCaptureDevice) {
         let m = manual
-        guard m.isoAuto != m.shutterAuto, d.exposureMode == .custom else { return }
+        guard !bursting, m.isoAuto != m.shutterAuto, d.exposureMode == .custom else { return }
         let off = d.exposureTargetOffset
         guard off.isFinite, abs(off) > 0.08 else { return }
         let factor = pow(2.0, -Double(off) * 0.6)
@@ -722,6 +738,7 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Capture
 
     func capture() {
+        if multiCount > 1 { captureMulti(); return }
         let mode = rawMode, save = saveMode, look = baseLook, grade = grade, angle = captureAngle
         let recipe = self.look
         let zoom = currentZoom
@@ -805,6 +822,84 @@ final class CameraController: NSObject, ObservableObject {
                 completion: { [weak self] result in self?.captureFinished(id: id, result: result) })
             inFlight[id] = processor
             photoOutput.capturePhoto(with: settings, delegate: processor)
+        }
+    }
+
+    /// Multiple exposure: `multiCount` RAW frames, `multiInterval` seconds apart, exposure and white
+    /// balance held for the run, merged into one HEIC (MultiExposure.swift).
+    func captureMulti() {
+        let mode = rawMode, look = baseLook, grade = grade, angle = captureAngle
+        let recipe = self.look
+        let zoom = currentZoom, heic = heicSize
+        let count = multiCount, interval = multiInterval, blend = multiBlend
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        processingCount += 1
+
+        sessionQueue.async { [self] in
+            guard configured, let d = device else { captureFinished(id: nil, result: .failure(CamError.noCamera)); return }
+            guard multiInFlight == nil else {                       // one run at a time
+                DispatchQueue.main.async { self.processingCount = max(0, self.processingCount - 1) }
+                return
+            }
+            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
+                c.videoRotationAngle = shotAngle
+            }
+            let formats = photoOutput.availableRawPhotoPixelFormatTypes
+            let format: OSType? = mode == .proRAW
+                ? formats.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) })
+                : formats.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
+            guard let format else { captureFinished(id: nil, result: .failure(CamError.rawUnavailable)); return }
+
+            // One camera, one roll: the same exposure and colour for every frame.
+            let restore = holdExposure(d)
+            bursting = true
+            let liveSample: [Float]? = videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
+            var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
+                                         crop: zoom, mirror: d.position == .front)
+            options.recipe = recipe
+            options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
+            options.recoverHighlights = true
+            let needBig = heic != .mp12 || zoom > 1
+
+            let collector = MultiExposureCollector(
+                count: count, interval: interval, blend: blend, options: options, developQueue: developQueue,
+                willCapture: { [weak self] in self?.blink() },
+                captured: { [weak self] in
+                    self?.sessionQueue.async { restore(); self?.bursting = false }
+                },
+                finished: { [weak self] result in
+                    guard let self else { return }
+                    self.sessionQueue.async { self.multiInFlight = nil }
+                    self.captureFinished(id: nil, result: result)
+                })
+            multiInFlight = collector
+            let start = DispatchTime.now()
+            for i in 0..<count {
+                sessionQueue.asyncAfter(deadline: start + interval * Double(i)) { [self] in
+                    let s = AVCapturePhotoSettings(rawPixelFormatType: format)
+                    if needBig && mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
+                    s.photoQualityPrioritization = .speed
+                    collector.expect(s.uniqueID, index: i)
+                    photoOutput.capturePhoto(with: s, delegate: collector)
+                }
+            }
+        }
+    }
+
+    /// sessionQueue: lock auto exposure / auto white balance where they're on; returns how to undo it.
+    private func holdExposure(_ d: AVCaptureDevice) -> () -> Void {
+        guard (try? d.lockForConfiguration()) != nil else { return {} }
+        let autoExposure = d.exposureMode == .continuousAutoExposure && d.isExposureModeSupported(.locked)
+        let autoWB = d.whiteBalanceMode == .continuousAutoWhiteBalance && d.isWhiteBalanceModeSupported(.locked)
+        if autoExposure { d.exposureMode = .locked }
+        if autoWB { d.whiteBalanceMode = .locked }
+        d.unlockForConfiguration()
+        return {
+            guard (try? d.lockForConfiguration()) != nil else { return }
+            if autoExposure { d.exposureMode = .continuousAutoExposure }
+            if autoWB { d.whiteBalanceMode = .continuousAutoWhiteBalance }
+            d.unlockForConfiguration()
         }
     }
 

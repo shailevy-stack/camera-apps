@@ -303,6 +303,32 @@ private struct TopBar: View {
                     .frame(height: 44)
             }
 
+            Rectangle().fill(Theme.border).frame(width: 1, height: 12)
+
+            // Multiple exposure: frames, interval, blend.
+            Menu {
+                Picker("Exposures", selection: $camera.multiCount) {
+                    Text("Off · single shot").tag(1)
+                    ForEach(2...5, id: \.self) { n in Text("\(n) exposures").tag(n) }
+                }
+                Picker("Interval", selection: $camera.multiInterval) {
+                    ForEach([0.1, 0.2, 0.3, 0.5, 0.75, 1.0], id: \.self) { v in
+                        Text(String(format: "%.2g s apart", v)).tag(v)
+                    }
+                }
+                Picker("Blend", selection: $camera.multiBlend) {
+                    ForEach(MultiBlend.allCases) { b in Text(b.label).tag(b) }
+                }
+            } label: {
+                Text(camera.multiCount > 1
+                     ? "×\(camera.multiCount) · " + String(format: "%.2gS", camera.multiInterval)
+                     : "MULTI")
+                    .font(.system(size: 11, weight: camera.multiCount > 1 ? .semibold : .regular)).tracking(0.9)
+                    .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
+                    .frame(height: 44)
+            }
+            .accessibilityLabel("Multiple exposure")
+
             Spacer()
 
             Button { camera.toggleFront() } label: {
@@ -609,6 +635,11 @@ private struct BottomBar: View {
                 ZStack {
                     Circle().stroke(Theme.text, lineWidth: 1.5).frame(width: 78, height: 78)
                     Circle().fill(Theme.accent).frame(width: 62, height: 62)
+                    if camera.multiCount > 1 {                // multiple exposure armed
+                        Text("×\(camera.multiCount)")
+                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Theme.bg)
+                    }
                 }
             }
             .accessibilityLabel("Take photo")

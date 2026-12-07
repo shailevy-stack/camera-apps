@@ -221,6 +221,15 @@ enum RawDeveloper {
 
     // MARK: - Shared steps
 
+    // For the multiple exposure (MultiExposure.swift).
+    static func anchorFirstFrame(_ raw: CIRAWFilter, target: Float, crop c: CGFloat, native: CGSize) -> Float {
+        anchorExposure(raw, target: target, crop: c, native: native)
+    }
+    static func centreCrop(_ image: CIImage, by factor: CGFloat) -> CIImage { crop(image, by: factor) }
+    static func finishMulti(_ image: CIImage, base: CIImage, metadata: [String: Any], options: DevelopOptions) -> Output? {
+        finish(image, base: base, metadata: metadata, options: options, thumbnailOnly: false)
+    }
+
     private static func crop(_ image: CIImage, by factor: CGFloat) -> CIImage {
         guard factor > 1 else { return image }
         let e = image.extent
