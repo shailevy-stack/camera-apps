@@ -668,25 +668,29 @@ private struct BottomBar: View {
 
             Button { showMulti = true } label: {
                 VStack(spacing: 3) {
-                    CapsLabel(text: "MULTI")
+                    CapsLabel(text: "MULTI").frame(height: 12)
                     Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
                         .font(.system(size: 12, weight: .medium).monospacedDigit())
                         .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
+                        .frame(height: 15)
                 }
                 .frame(width: 48, height: 48)
             }
             .accessibilityLabel("Multiple exposure")
+            .padding(.trailing, 12)                      // air between MULTI and LOOK
 
             Button { showStrip.toggle() } label: {
+                // Same two fixed lines as MULTI, so the labels line up even when the name shrinks to fit.
                 VStack(spacing: 3) {
-                    CapsLabel(text: "LOOK")
+                    CapsLabel(text: "LOOK").frame(height: 12)
                     Text(lookName?.uppercased() ?? "NONE")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(showStrip ? Theme.accent : Theme.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
+                        .frame(height: 15)
                 }
-                .frame(width: 64, height: 48)
+                .frame(width: 66, height: 48)
             }
             .accessibilityLabel(showStrip ? "Hide looks" : "Show looks")
             }
