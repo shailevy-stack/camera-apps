@@ -1,0 +1,27 @@
+# Sets up / refreshes TestFlight external testing (public link) for both apps. Run from the Actions tab.
+name: TestFlight external testing
+on:
+  workflow_dispatch:
+    inputs:
+      contact_email: { description: Review contact email, required: true, default: shailevy@gmail.com }
+      contact_phone: { description: Review contact phone, required: true }
+      submit: { description: Submit the newest build to Beta App Review, type: boolean, default: true }
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet pyjwt cryptography
+      - name: Run
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          CONTACT_EMAIL: ${{ inputs.contact_email }}
+          CONTACT_PHONE: ${{ inputs.contact_phone }}
+          SUBMIT: ${{ inputs.submit }}
+        run: |
+          export KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$KEY_PATH"
+          python3 .github/scripts/external_testing.py
+          rm -f "$KEY_PATH"
