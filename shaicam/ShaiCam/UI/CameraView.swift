@@ -309,7 +309,9 @@ private struct TopBar: View {
         HStack(spacing: 14) {
             Menu {
                 Picker("RAW format", selection: $camera.rawMode) {
-                    Text("ProRAW · 48 MP").tag(RawMode.proRAW)
+                    if camera.proRAWSupported {
+                        Text("ProRAW · 48 MP").tag(RawMode.proRAW)
+                    }
                     Text("Sensor RAW · 12 MP · fast, less range").tag(RawMode.bayer)
                 }
             } label: {

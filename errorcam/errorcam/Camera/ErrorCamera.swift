@@ -202,7 +202,7 @@ final class ErrorCamera: NSObject, ObservableObject {
             default: focal = Int((24 * rel / 5).rounded() * 5)
             }
             lensList.append(Lens(id: "\(d.uniqueID)@1", deviceID: d.uniqueID, zoom: 1, focal: focal))
-            if d.deviceType == .builtInWideAngleCamera || d.deviceType == .builtInTelephotoCamera {
+            if d.deviceType == .builtInWideAngleCamera || d.deviceType == .builtInTelephotoCamera, Self.has48MP(d) {
                 lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: focal * 2))
             }
         }
@@ -255,6 +255,17 @@ final class ErrorCamera: NSObject, ObservableObject {
             d.unlockForConfiguration()
         }
         if session.isRunning { remeter() }
+        // Say it right away when this camera has no sensor RAW (some selfie cameras), not on the shutter.
+        sessionQueue.async { [self] in
+            let raw = photoOutput.availableRawPhotoPixelFormatTypes.contains(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
+            if !raw { DispatchQueue.main.async { self.errorMessage = "ERR no sensor RAW on this camera. Pick another lens" } }
+        }
+    }
+
+    /// A 2× crop only makes sense on a 48 MP sensor (12 MP left); on 12 MP sensors it would be 3 MP.
+    private static func has48MP(_ d: AVCaptureDevice) -> Bool {
+        let widest = d.formats.flatMap { $0.supportedMaxPhotoDimensions }.map { Int($0.width) }.max() ?? 0
+        return widest >= 7000
     }
 
     /// The viewfinder is portrait-locked: learn each camera's upright angle once, while the phone is upright.

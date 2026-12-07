@@ -76,6 +76,8 @@ final class CameraController: NSObject, ObservableObject {
     @Published private(set) var isFocusing = false
 
     @Published private(set) var proRAWSupported = true
+    /// Whether this iPhone can shoot ProRAW at all (checked once with the main camera).
+    private var phoneHasProRAW: Bool?
     @Published private(set) var processingCount = 0
     @Published private(set) var lastThumbnail: UIImage?
     @Published private(set) var shutterBlink = false
@@ -236,11 +238,11 @@ final class CameraController: NSObject, ObservableObject {
             default: focal = Int((24 * rel / 5).rounded() * 5)      // tele → 100
             }
             lensList.append(Lens(id: "\(d.uniqueID)@1", deviceID: d.uniqueID, zoom: 1, focal: focal))
-            if d.deviceType == .builtInWideAngleCamera, d.activeFormat.videoMaxZoomFactor >= 2 {
+            if d.deviceType == .builtInWideAngleCamera, d.activeFormat.videoMaxZoomFactor >= 2, Self.has48MP(d) {
                 lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: 48))
             }
             // 200 mm: the centre 12 MP of the 48 MP telephoto (what the Camera app calls 8×).
-            if d.deviceType == .builtInTelephotoCamera, d.activeFormat.videoMaxZoomFactor >= 2 {
+            if d.deviceType == .builtInTelephotoCamera, d.activeFormat.videoMaxZoomFactor >= 2, Self.has48MP(d) {
                 lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: focal * 2))
             }
         }
@@ -255,6 +257,12 @@ final class CameraController: NSObject, ObservableObject {
             self.lastBackLensID = startID
         }
         applyManual(force: true)
+    }
+
+    /// A 2× crop only makes sense on a 48 MP sensor (12 MP left); on 12 MP sensors it would be 3 MP.
+    private static func has48MP(_ d: AVCaptureDevice) -> Bool {
+        let widest = d.formats.flatMap { $0.supportedMaxPhotoDimensions }.map { Int($0.width) }.max() ?? 0
+        return widest >= 7000
     }
 
     private func attach(_ newDevice: AVCaptureDevice) {
@@ -281,7 +289,14 @@ final class CameraController: NSObject, ObservableObject {
            }) {
             photoOutput.maxPhotoDimensions = best   // 48 MP where available
         }
-        DispatchQueue.main.async { self.proRAWSupported = pro }
+        if phoneHasProRAW == nil {
+            phoneHasProRAW = pro
+            // Phones without ProRAW (non-Pro iPhones) start in sensor RAW and never offer ProRAW.
+            DispatchQueue.main.async {
+                self.proRAWSupported = pro
+                if !pro && self.rawMode == .proRAW { self.rawMode = .bayer }
+            }
+        }
     }
 
     private func configureVideoConnection() {
@@ -739,7 +754,7 @@ final class CameraController: NSObject, ObservableObject {
 
     func capture() {
         if multiCount > 1 { captureMulti(); return }
-        let mode = rawMode, save = saveMode, look = baseLook, grade = grade, angle = captureAngle
+        let chosenMode = rawMode, chosenSave = saveMode, chosenLook = baseLook, grade = grade, angle = captureAngle
         let recipe = self.look
         let zoom = currentZoom
         let heic = heicSize
@@ -752,6 +767,19 @@ final class CameraController: NSObject, ObservableObject {
             let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
             if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
                 c.videoRotationAngle = shotAngle
+            }
+            // Fallbacks for cameras that can't do the chosen RAW: ProRAW → sensor RAW → Apple's processed
+            // photo with the look on top (HEIC only), so a shot never fails just because of the hardware.
+            var mode = chosenMode, save = chosenSave, look = chosenLook
+            let available = photoOutput.availableRawPhotoPixelFormatTypes
+            let hasPro = available.contains(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) })
+            let hasBayer = available.contains(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
+            if mode == .proRAW && !hasPro && hasBayer { mode = .bayer }
+            if (mode == .proRAW && !hasPro) || (mode == .bayer && !hasBayer) {
+                if save != .gradedOnly || look != .apple {
+                    save = .gradedOnly; look = .apple
+                    DispatchQueue.main.async { self.errorMessage = "No RAW on this camera: saved as HEIC with your look." }
+                }
             }
             // RAW is needed when it's saved or when ShaiCam develops it itself;
             // Apple's processed photo is needed when the LUT goes on top of it ("as seen").
@@ -828,7 +856,7 @@ final class CameraController: NSObject, ObservableObject {
     /// Multiple exposure: `multiCount` RAW frames, `multiInterval` seconds apart, exposure and white
     /// balance held for the run, merged into one HEIC (MultiExposure.swift).
     func captureMulti() {
-        let mode = rawMode, look = baseLook, grade = grade, angle = captureAngle
+        let chosenMode = rawMode, look = baseLook, grade = grade, angle = captureAngle
         let recipe = self.look
         let zoom = currentZoom, heic = heicSize
         let count = multiCount, interval = multiInterval, blend = multiBlend
@@ -846,9 +874,10 @@ final class CameraController: NSObject, ObservableObject {
                 c.videoRotationAngle = shotAngle
             }
             let formats = photoOutput.availableRawPhotoPixelFormatTypes
-            let format: OSType? = mode == .proRAW
-                ? formats.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) })
-                : formats.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
+            let proFormat = formats.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) })
+            let bayerFormat = formats.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
+            let mode: RawMode = (chosenMode == .proRAW && proFormat != nil) ? .proRAW : .bayer
+            let format: OSType? = mode == .proRAW ? proFormat : bayerFormat
             guard let format else { captureFinished(id: nil, result: .failure(CamError.rawUnavailable)); return }
 
             // One camera, one roll: the same exposure and colour for every frame.
