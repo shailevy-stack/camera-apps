@@ -221,7 +221,7 @@ struct AssetPager: View {
                 }
                 .accessibilityLabel(current?.isFavorite == true ? "Remove from favorites" : "Add to favorites")
                 Spacer()
-                if hasRaw, let a = current {
+                if let a = current {
                     Button { processing = ProcessTarget(asset: a) } label: {
                         VStack(spacing: 3) {
                             Image(systemName: "slider.horizontal.below.rectangle")
@@ -234,7 +234,7 @@ struct AssetPager: View {
                         .frame(width: 56, height: 48)
                     }
                     .foregroundStyle(Theme.text)
-                    .accessibilityLabel("Process RAW")
+                    .accessibilityLabel(hasRaw ? "Process RAW" : "Process photo")
                 } else {
                     Color.clear.frame(width: 56, height: 48)
                 }

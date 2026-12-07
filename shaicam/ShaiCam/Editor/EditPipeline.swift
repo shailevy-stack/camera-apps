@@ -43,9 +43,11 @@ enum EditPipeline {
         var iso: Double
         /// The RAW engine does its own noise reduction for this file (then the output layer works lighter).
         var rawNR: Bool
+        /// A processed photo (HEIC/JPEG): already denoised by the camera, so automatic is off.
+        var preDenoised = false
         /// Automatic strengths for this ISO.
-        var autoLuma: Double { min(1, max(0, log2(max(iso, 50) / 200) / 4)) * (rawNR ? 0.35 : 0.7) }
-        var autoColor: Double { min(1, max(0, log2(max(iso, 50) / 80) / 4)) * (rawNR ? 0.5 : 1) }
+        var autoLuma: Double { preDenoised ? 0 : min(1, max(0, log2(max(iso, 50) / 200) / 4)) * (rawNR ? 0.35 : 0.7) }
+        var autoColor: Double { preDenoised ? 0 : min(1, max(0, log2(max(iso, 50) / 80) / 4)) * (rawNR ? 0.5 : 1) }
 
         static func iso(from props: [String: Any]) -> Double {
             let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any]
@@ -173,37 +175,43 @@ enum EditPipeline {
         NoiseContext(iso: iso, rawNR: raw.isLuminanceNoiseReductionSupported || raw.isColorNoiseReductionSupported)
     }
 
-    // MARK: Below-zero sharpening ("less than the camera default")
+    // MARK: Sharpening and local contrast at the source
     //
-    // Above zero, Sharpen adds output sharpening on top of the RAW engine's default. Below zero it takes
-    // the default away, in two layers:
-    //  1. At the source: the RAW engine's own sharpening and micro-detail amounts are scaled down from
-    //     their per-camera defaults (where the file supports it) — nothing is added that must be undone.
-    //  2. On the output: an inverse unsharp mask on luminance only — L' = L − a·(L − Gσ*L) — which
-    //     removes the edge contrast a default sharpen of that radius adds (σ ≈ 1 px at 12 MP, scaled
-    //     with size), without shifting colour. This also covers files whose engine sharpening is fixed.
-    // n = how far below zero (0…1). Both layers are deterministic, so preview, capture and export agree.
+    // Zero on the Sharpen slider is neutral: no sharpening anywhere. The RAW engine's own sharpening is
+    // switched off and its micro-detail boost turned well down (both are on by default, and together
+    // with Smart HDR they make the typical crunchy iPhone edge). Nothing is added that must be undone.
+    //  · above zero: our own luminance sharpening, applied last, at the output size (amount + radius).
+    //  · below zero ("softer than neutral"): the micro-detail boost goes the rest of the way down and an
+    //    inverse unsharp mask on luminance — L' = L − a·(L − Gσ*L) — lowers fine edge contrast.
+    // ProRAW files also carry Apple's Smart HDR local tone map (a Clarity-like local contrast map) that
+    // the RAW engine applies by default. It's off unless the Smart HDR slider asks for it (0…1 of
+    // Apple's amount). All of it is deterministic, so preview, capture and export agree.
 
     /// Per-filter defaults, read before anything is changed.
-    private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float)] = [:]
+    private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float, ltm: Float)] = [:]
     private static let detailLock = NSLock()
+
+    /// Micro-detail boost at neutral (fraction of the engine's default) and at the bottom of the slider.
+    private static let detailAtZero: Float = 0.4
+    private static let detailAtBottom: Float = 0.1
 
     static func setSourceDetail(_ raw: CIRAWFilter, _ r: EditRecipe) {
         let key = ObjectIdentifier(raw)
-        let d: (sharp: Float, detail: Float) = detailLock.withLock {
+        let d: (sharp: Float, detail: Float, ltm: Float) = detailLock.withLock {
             if let d = detailDefaults[key] { return d }
-            let d = (raw.sharpnessAmount, raw.detailAmount)
+            let d = (raw.sharpnessAmount, raw.detailAmount, raw.localToneMapAmount)
             detailDefaults[key] = d
             return d
         }
         let n = Float(max(0, min(1, -r.sharpness / 0.25)))        // 0 at/above zero, 1 at the bottom
-        if raw.isSharpnessSupported {
-            let v = d.sharp * (1 - n)
-            if raw.sharpnessAmount != v { raw.sharpnessAmount = v }
-        }
+        if raw.isSharpnessSupported, raw.sharpnessAmount != 0 { raw.sharpnessAmount = 0 }
         if raw.isDetailSupported {
-            let v = d.detail * (1 - 0.6 * n)
+            let v = d.detail * (detailAtZero + (detailAtBottom - detailAtZero) * n)
             if raw.detailAmount != v { raw.detailAmount = v }
+        }
+        if raw.isLocalToneMapSupported {
+            let v = d.ltm * Float(max(0, min(1, r.smartHDR)))
+            if raw.localToneMapAmount != v { raw.localToneMapAmount = v }
         }
     }
 
@@ -326,7 +334,7 @@ enum EditPipeline {
         let e = input.extent
         let f = CIFilter.sharpenLuminance()
         f.inputImage = input.clampedToExtent()
-        f.sharpness = Float(r.sharpness * 1.6)
+        f.sharpness = Float(r.sharpness * 2)
         f.radius = Float((0.6 + r.sharpRadius * 2.4) * max(e.width, e.height) / 4032)
         return f.outputImage?.cropped(to: e) ?? input
     }
@@ -336,6 +344,28 @@ enum EditPipeline {
         guard let c, !c.isFull else { return nil }
         return CGRect(x: e.minX + c.x * e.width, y: e.minY + (1 - c.y - c.h) * e.height,
                       width: c.w * e.width, height: c.h * e.height).integral.intersection(e)
+    }
+
+    /// The photo turned and mirrored as the recipe says (before the crop), with its origin at zero.
+    static func oriented(_ input: CIImage, _ r: EditRecipe) -> CIImage {
+        guard r.isReoriented else { return input }
+        var img = input
+        if r.mirrored { img = img.oriented(.upMirrored) }
+        switch ((r.rotation % 4) + 4) % 4 {
+        case 1: img = img.oriented(.right)        // a quarter turn clockwise
+        case 2: img = img.oriented(.down)
+        case 3: img = img.oriented(.left)
+        default: break
+        }
+        let e = img.extent
+        return img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+    }
+
+    /// Orientation, then the crop: how the photo is shown and exported.
+    static func framed(_ input: CIImage, _ r: EditRecipe) -> CIImage {
+        let img = oriented(input, r)
+        guard let c = cropRect(r.crop, in: img.extent) else { return img }
+        return img.cropped(to: c).transformed(by: CGAffineTransform(translationX: -c.minX, y: -c.minY))
     }
 
     /// Curves and split toning.
@@ -610,17 +640,11 @@ enum EditPipeline {
     }
 
     /// Full-resolution render of the edit, with the photo's EXIF.
-    static func export(dng: Data, recipe: EditRecipe, grade: Grade?, asShot: AsShot, format: Format) -> Data? {
-        guard let raw = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image") else { return nil }
-        configure(raw, recipe, asShot: asShot)
-        guard let developed = raw.outputImage else { return nil }
-        var props: [String: Any] = [:]
-        if let src = CGImageSourceCreateWithData(dng as CFData, nil),
-           let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] {
-            props = p
-        }
-        var image = process(developed, recipe, applier: grade.map { LUTApplier(grade: $0) },
-                            noise: noiseContext(raw, iso: NoiseContext.iso(from: props)))
+    static func export(source data: Data, isRaw: Bool, recipe: EditRecipe, grade: Grade?, format: Format) -> Data? {
+        guard let src = EditSource(data: data, isRaw: isRaw, previewSide: nil) else { return nil }
+        guard let developed = src.developed(recipe) else { return nil }
+        var props = src.props
+        var image = process(developed, recipe, applier: grade.map { LUTApplier(grade: $0) }, noise: src.noise)
         props[kCGImagePropertyOrientation as String] = 1
         if var tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
@@ -631,9 +655,7 @@ enum EditPipeline {
         props.removeValue(forKey: kCGImagePropertyMakerAppleDictionary as String)
         props.removeValue(forKey: kCGImagePropertyPixelWidth as String)
         props.removeValue(forKey: kCGImagePropertyPixelHeight as String)
-        if let c = cropRect(recipe.crop, in: image.extent) {
-            image = image.cropped(to: c).transformed(by: CGAffineTransform(translationX: -c.minX, y: -c.minY))
-        }
+        image = framed(image, recipe)
         image = image.settingProperties(props)
 
         switch format {
@@ -649,20 +671,108 @@ enum EditPipeline {
     }
 }
 
-/// Holds one photo's RAW while it's open in the editor — Apple's recipe for interactive RAW editing:
+/// What a photo is edited from: its RAW, developed by the RAW engine, or — for a photo without one —
+/// the processed HEIC/JPEG. A processed photo has no RAW white balance to re-develop, so its WB is
+/// shifted from an assumed daylight white, and its noise reduction starts at zero (already done).
+final class EditSource {
+    let raw: CIRAWFilter?
+    let props: [String: Any]
+    let asShot: EditPipeline.AsShot
+    let noise: EditPipeline.NoiseContext
+    /// Processed photos: the decoded image (linear, upright), at preview size when asked.
+    private let processed: CIImage?
+    var isRaw: Bool { raw != nil }
+
+    /// White point a processed photo is taken to be balanced to.
+    static let processedWhite = EditPipeline.AsShot(temperature: 6500, tint: 0)
+
+    /// `previewSide`: develop at about this long side (the editor); nil = full resolution (export).
+    init?(data: Data, isRaw: Bool, previewSide: CGFloat?, renderContext: CIContext? = nil) {
+        var props: [String: Any] = [:]
+        if let s = CGImageSourceCreateWithData(data as CFData, nil),
+           let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [String: Any] { props = p }
+        self.props = props
+        let iso = EditPipeline.NoiseContext.iso(from: props)
+        if isRaw {
+            guard let raw = CIRAWFilter(imageData: data, identifierHint: "com.adobe.raw-image") else { return nil }
+            self.raw = raw
+            self.processed = nil
+            self.asShot = EditPipeline.AsShot(temperature: raw.neutralTemperature, tint: raw.neutralTint)
+            if let side = previewSide {
+                let native = raw.nativeSize
+                raw.scaleFactor = Float(min(1, side / max(native.width, native.height)))
+            }
+            self.noise = EditPipeline.noiseContext(raw, iso: iso)
+        } else {
+            guard var img = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
+            let e0 = img.extent
+            img = img.transformed(by: CGAffineTransform(translationX: -e0.minX, y: -e0.minY))
+            if let side = previewSide, max(img.extent.width, img.extent.height) > side {
+                let f = CIFilter.lanczosScaleTransform()
+                f.inputImage = img
+                f.scale = Float(side / max(img.extent.width, img.extent.height))
+                f.aspectRatio = 1
+                if let out = f.outputImage { img = out }
+                // Decode and scale once: later edits start from this small copy, not the full file.
+                if let ctx = renderContext,
+                   let cg = ctx.createCGImage(img, from: img.extent, format: .RGBAh,
+                                              colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)) {
+                    img = CIImage(cgImage: cg)
+                }
+            }
+            self.raw = nil
+            self.processed = img
+            self.asShot = Self.processedWhite
+            self.noise = EditPipeline.NoiseContext(iso: iso, rawNR: false, preDenoised: true)
+        }
+    }
+
+    /// The photo before the edit's processing: the RAW developed with the recipe's white balance
+    /// and source settings, or the processed photo with its WB shifted.
+    func developed(_ r: EditRecipe) -> CIImage? {
+        if let raw {
+            let wb = r.effectiveWB(asShotTemp: Double(asShot.temperature), asShotTint: Double(asShot.tint))
+            raw.extendedDynamicRangeAmount = 1
+            if raw.exposure != 0 { raw.exposure = 0 }
+            let temp = Float(wb.temp), tint = Float(wb.tint)
+            if raw.neutralTemperature != temp { raw.neutralTemperature = temp }
+            if raw.neutralTint != tint { raw.neutralTint = tint }
+            EditPipeline.setSourceDetail(raw, r)
+            EditPipeline.setSourceNoise(raw, r)
+            return raw.outputImage
+        }
+        guard let img = processed else { return nil }
+        guard r.hasWhiteBalance else { return img }
+        // Same meaning as the RAW's white point: telling it the light was bluer makes the photo warmer.
+        let wb = r.effectiveWB(asShotTemp: Double(asShot.temperature), asShotTint: Double(asShot.tint))
+        let f = CIFilter.temperatureAndTint()
+        f.inputImage = img
+        f.neutral = CIVector(x: CGFloat(wb.temp), y: CGFloat(wb.tint))
+        f.targetNeutral = CIVector(x: CGFloat(asShot.temperature), y: CGFloat(asShot.tint))
+        return f.outputImage?.cropped(to: img.extent) ?? img
+    }
+}
+
+/// Holds one photo while it's open in the editor — Apple's recipe for interactive RAW editing:
 /// one live CIRAWFilter at screen size, a CIContext that caches intermediates (so the expensive RAW
 /// decode is reused while sliders move), rendering straight into a Metal view. No readbacks per change.
+/// Photos without a RAW open from their HEIC/JPEG (decoded once at screen size).
 final class ProcessEngine: ObservableObject {
     let renderer = PreviewRenderer(cacheIntermediates: true)
     @Published private(set) var loadError: String?
     @Published private(set) var asShot: EditPipeline.AsShot?
     @Published private(set) var ready = false
-    /// Size of the developed preview (for drawing the crop frame).
+    /// Size of the developed preview before turning/mirroring (for drawing the crop frame).
     @Published private(set) var imageSize: CGSize = .zero
     /// Automatic noise-reduction strengths for this photo (what the sliders show until moved).
     @Published private(set) var autoNoise: (luma: Double, color: Double) = (0, 0)
+    /// The photo is edited from its RAW (false: from the processed HEIC/JPEG).
+    @Published private(set) var isRaw = true
+    /// The file carries Apple's Smart HDR local tone map (ProRAW).
+    @Published private(set) var hasSmartHDR = false
 
-    private(set) var dng: Data?
+    /// The file the edit is made from (RAW or HEIC/JPEG), for export.
+    private(set) var sourceData: Data?
     /// Small frames (before the profile) for the profile tiles; nil when the tiles aren't shown.
     var tileSink: ((CIImage) -> Void)? {
         get { queue.sync { _tileSink } }
@@ -671,16 +781,14 @@ final class ProcessEngine: ObservableObject {
 
     private let queue = DispatchQueue(label: "ws.shai.cam.process", qos: .userInitiated)
     // queue-confined:
-    private var raw: CIRAWFilter?
-    private var shot = EditPipeline.AsShot(temperature: 5500, tint: 0)
+    private var source: EditSource?
     private var peak: Float = 1
-    private var noise: EditPipeline.NoiseContext?
     private var originalImage: CIImage?
     private var editedImage: CIImage?
     private var tileImage: CIImage?
     private var showingOriginal = false
     private var cropEditing = false
-    private var lastCrop: CropRect?
+    private var lastRecipe = EditRecipe()
     private var appliers: [String: LUTApplier] = [:]
     private var _tileSink: ((CIImage) -> Void)?
     private var lastTilePush = Date.distantPast
@@ -689,54 +797,63 @@ final class ProcessEngine: ObservableObject {
 
     func load(asset: PHAsset, completion: @escaping () -> Void) {
         let resources = PHAssetResource.assetResources(for: asset)
-        guard let res = resources.first(where: { $0.uniformTypeIdentifier == "com.adobe.raw-image" })
-                ?? resources.first(where: { $0.type == .alternatePhoto }) else {
-            loadError = "This photo has no RAW file."
-            return
-        }
-        let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
-        var buffer = Data()
-        PHAssetResourceManager.default().requestData(for: res, options: options, dataReceivedHandler: { chunk in
-            buffer.append(chunk)
-        }, completionHandler: { [weak self] error in
-            guard let self else { return }
-            if let error {
-                DispatchQueue.main.async { self.loadError = error.localizedDescription }
-                return
-            }
-            let data = buffer
-            self.queue.async {
-                guard let raw = CIRAWFilter(imageData: data, identifierHint: "com.adobe.raw-image") else {
-                    DispatchQueue.main.async { self.loadError = "Couldn't read the RAW file." }
+        if let res = resources.first(where: { $0.uniformTypeIdentifier == "com.adobe.raw-image" })
+            ?? resources.first(where: { $0.type == .alternatePhoto }) {
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            var buffer = Data()
+            PHAssetResourceManager.default().requestData(for: res, options: options, dataReceivedHandler: { chunk in
+                buffer.append(chunk)
+            }, completionHandler: { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    DispatchQueue.main.async { self.loadError = error.localizedDescription }
                     return
                 }
-                let shot = EditPipeline.AsShot(temperature: raw.neutralTemperature, tint: raw.neutralTint)
-                let native = raw.nativeSize
-                raw.scaleFactor = Float(min(1, 1400 / max(native.width, native.height)))
-                EditPipeline.configure(raw, .neutral, asShot: shot)
-                self.raw = raw
-                self.shot = shot
-                var props: [String: Any] = [:]
-                if let src = CGImageSourceCreateWithData(data as CFData, nil),
-                   let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] { props = p }
-                let noise = EditPipeline.noiseContext(raw, iso: EditPipeline.NoiseContext.iso(from: props))
-                self.noise = noise
-                DispatchQueue.main.async { self.autoNoise = (noise.autoLuma, noise.autoColor) }
-                if let developed = raw.outputImage {
-                    let size = developed.extent.size
-                    DispatchQueue.main.async { self.imageSize = size }
-                    self.peak = RawDeveloper.measurePeak(developed)      // once, at load
-                    self.originalImage = EditPipeline.process(developed, .neutral, applier: nil, peak: self.peak, noise: noise)
+                self.open(buffer, isRaw: true, completion: completion)
+            })
+        } else {
+            // No RAW: edit the photo as it is in Photos (HEIC/JPEG).
+            let options = PHImageRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.version = .current
+            options.deliveryMode = .highQualityFormat
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { [weak self] data, _, _, _ in
+                guard let self else { return }
+                guard let data else {
+                    DispatchQueue.main.async { self.loadError = "Couldn't read this photo." }
+                    return
                 }
-                DispatchQueue.main.async {
-                    self.dng = data
-                    self.asShot = shot
-                    self.ready = true
-                    completion()
-                }
+                self.open(data, isRaw: false, completion: completion)
             }
-        })
+        }
+    }
+
+    private func open(_ data: Data, isRaw: Bool, completion: @escaping () -> Void) {
+        queue.async { [self] in
+            guard let src = EditSource(data: data, isRaw: isRaw, previewSide: 1400, renderContext: renderer.context) else {
+                DispatchQueue.main.async { self.loadError = isRaw ? "Couldn't read the RAW file." : "Couldn't read this photo." }
+                return
+            }
+            source = src
+            let noise = src.noise
+            let smartHDR = src.raw?.isLocalToneMapSupported ?? false
+            DispatchQueue.main.async { self.autoNoise = (noise.autoLuma, noise.autoColor) }
+            if let developed = src.developed(.neutral) {
+                let size = developed.extent.size
+                DispatchQueue.main.async { self.imageSize = size }
+                peak = RawDeveloper.measurePeak(developed)      // once, at load
+                originalImage = EditPipeline.process(developed, .neutral, applier: nil, peak: peak, noise: noise)
+            }
+            DispatchQueue.main.async {
+                self.sourceData = data
+                self.isRaw = isRaw
+                self.hasSmartHDR = smartHDR
+                self.asShot = src.asShot
+                self.ready = true
+                completion()
+            }
+        }
     }
 
     /// Latest request wins; requests in between are skipped. Building the image graph is cheap —
@@ -749,20 +866,14 @@ final class ProcessEngine: ObservableObject {
             while let job = pending {
                 pending = nil
                 let r = job.0
-                guard let raw else { break }
-                let wb = r.effectiveWB(asShotTemp: Double(shot.temperature), asShotTint: Double(shot.tint))
-                let temp = Float(wb.temp), tint = Float(wb.tint)
-                if raw.neutralTemperature != temp { raw.neutralTemperature = temp }
-                if raw.neutralTint != tint { raw.neutralTint = tint }
-                EditPipeline.setSourceDetail(raw, r)
-                EditPipeline.setSourceNoise(raw, r)
-                guard let developed = raw.outputImage else { break }
-                let before = EditPipeline.process(developed, r, applier: nil, peak: peak, stopBeforeProfile: true, noise: noise)
+                guard let source, let developed = source.developed(r) else { break }
+                let before = EditPipeline.process(developed, r, applier: nil, peak: peak, stopBeforeProfile: true,
+                                                  noise: source.noise)
                 var out = before
                 if let a = applier(for: job.1) { out = a.apply(out) }
                 out = EditPipeline.finishing(out, r)
                 out = out.cropped(to: developed.extent)      // nothing may spill into the letterbox
-                lastCrop = r.crop
+                lastRecipe = r
                 editedImage = out
                 tileImage = before
                 if !showingOriginal { renderer.push(displayed(out)) }
@@ -776,8 +887,8 @@ final class ProcessEngine: ObservableObject {
     func snapshotJPEG(_ completion: @escaping (Data?) -> Void) {
         queue.async { [self] in
             let data = editedImage.flatMap { img -> Data? in
-                let shown = EditPipeline.cropRect(lastCrop, in: img.extent).map { img.cropped(to: $0) } ?? img
-                return renderer.context.jpegRepresentation(of: shown, colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!,
+                renderer.context.jpegRepresentation(of: EditPipeline.framed(img, lastRecipe),
+                    colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!,
                     options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85])
             }
             DispatchQueue.main.async { completion(data) }
@@ -792,7 +903,7 @@ final class ProcessEngine: ObservableObject {
         }
     }
 
-    /// While the crop tool is open the whole photo shows (with the frame drawn over it);
+    /// While the crop tool is open the whole photo shows (turned/mirrored, with the frame drawn over it);
     /// otherwise the cropped result.
     func setCropEditing(_ on: Bool) {
         queue.async { [self] in
@@ -802,8 +913,7 @@ final class ProcessEngine: ObservableObject {
     }
 
     private func displayed(_ img: CIImage) -> CIImage {
-        guard !cropEditing, let c = EditPipeline.cropRect(lastCrop, in: img.extent) else { return img }
-        return img.cropped(to: c)
+        cropEditing ? EditPipeline.oriented(img, lastRecipe) : EditPipeline.framed(img, lastRecipe)
     }
 
     // MARK: queue

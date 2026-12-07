@@ -135,7 +135,7 @@ struct ProcessView: View {
             if panel == .crop && engine.ready {
                 CropOverlay(crop: Binding(get: { recipe.crop ?? .full },
                                           set: { recipe.crop = $0.isFull ? nil : $0 }),
-                            ratio: cropRatio, imageSize: engine.imageSize)
+                            ratio: cropRatio, imageSize: shownSize)
             }
             if let error = engine.loadError {
                 Text(error).font(.system(size: 13)).foregroundStyle(Theme.secondary)
@@ -284,13 +284,18 @@ struct ProcessView: View {
         case .texture:
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    // Zero sits at 20% of the bar: the short left part takes away the camera's own sharpening.
+                    // Zero (at 20% of the bar) = no sharpening; the short left part goes softer than neutral.
                     SliderRow(title: "SHARPEN", value: $recipe.sharpness, range: -0.25...1, neutral: 0) {
                         $0 < 0 ? "−\(Int((-$0 / 0.25 * 100).rounded()))" : "\(Int(($0 * 100).rounded()))"
                     }
                     SliderRow(title: "RADIUS", value: $recipe.sharpRadius, range: 0...1, neutral: 0.5) {
                         String(format: "%.1f", 0.6 + $0 * 2.4)
                     }
+                    // Apple's local tone map, stored in ProRAW files: off by default.
+                    SliderRow(title: "SMART HDR", value: $recipe.smartHDR, range: 0...1, neutral: 0,
+                              centered: false) { engine.hasSmartHDR ? "\(Int(($0 * 100).rounded()))" : "—" }
+                        .disabled(!engine.hasSmartHDR)
+                        .opacity(engine.hasSmartHDR ? 1 : 0.35)
                     // Noise: automatic for the photo's ISO until moved; double-tap returns to auto.
                     SliderRow(title: "NOISE", value: nrBinding(\.noiseReduction, auto: engine.autoNoise.luma),
                               range: 0...1, neutral: engine.autoNoise.luma, centered: false) {
@@ -318,10 +323,16 @@ struct ProcessView: View {
 
     private static let cropRatios = ["FREE", "ORIGINAL", "1:1", "4:5", "3:2", "16:9"]
 
+    /// The photo's size as shown: turned a quarter turn, width and height swap.
+    private var shownSize: CGSize {
+        let s = engine.imageSize
+        return recipe.rotation % 2 == 1 ? CGSize(width: s.height, height: s.width) : s
+    }
+
     /// Pixel ratio (w/h) of the locked aspect, or nil for free.
     private var cropRatio: Double? {
         guard let a = recipe.cropAspect else { return nil }
-        if a == "ORIGINAL" { return engine.imageSize.height > 0 ? Double(engine.imageSize.width / engine.imageSize.height) : nil }
+        if a == "ORIGINAL" { return shownSize.height > 0 ? Double(shownSize.width / shownSize.height) : nil }
         let parts = a.split(separator: ":").compactMap { Double($0) }
         return parts.count == 2 && parts[1] > 0 ? parts[0] / parts[1] : nil
     }
@@ -338,7 +349,7 @@ struct ProcessView: View {
     private func setAspect(_ a: String?) {
         recipe.cropAspect = a
         guard let ratio = cropRatio else { return }
-        recipe.crop = CropOverlay.centred(ratio: ratio, imageSize: engine.imageSize)
+        recipe.crop = CropOverlay.centred(ratio: ratio, imageSize: shownSize)
         if recipe.crop?.isFull == true { recipe.crop = nil }
     }
 
@@ -360,23 +371,33 @@ struct ProcessView: View {
                 }
                 .padding(.horizontal, 18)
             }
-            HStack(spacing: 20) {
+            HStack(spacing: 16) {
+                Button { recipe.rotateClockwise() } label: {
+                    Label("ROTATE", systemImage: "rotate.right").font(.system(size: 11, weight: .medium))
+                }
+                Button { recipe.mirror() } label: {
+                    Label("MIRROR", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                        .font(.system(size: 11, weight: .medium))
+                }
                 Button {
                     // portrait ⇄ landscape for the locked ratio
                     guard let a = recipe.cropAspect, a.contains(":") else { return }
                     setAspect(a.split(separator: ":").reversed().joined(separator: ":"))
                 } label: {
-                    Label("ROTATE FRAME", systemImage: "rectangle.portrait.rotate").font(.system(size: 11, weight: .medium))
+                    Label("FRAME", systemImage: "rectangle.portrait.rotate").font(.system(size: 11, weight: .medium))
                 }
                 .disabled(!(recipe.cropAspect?.contains(":") ?? false) || recipe.cropAspect == "1:1")
                 Spacer()
-                Button { recipe.crop = nil; recipe.cropAspect = nil } label: {
+                Button {
+                    recipe.crop = nil; recipe.cropAspect = nil; recipe.rotation = 0; recipe.mirrored = false
+                } label: {
                     Text("RESET").font(.system(size: 11, weight: .medium)).tracking(1)
                 }
             }
+            .labelStyle(.titleAndIcon)
             .foregroundStyle(Theme.text)
             .padding(.horizontal, 18)
-            Text("Drag inside the frame to move it, drag a corner to resize. Crop is for this photo's export only — presets never carry it.")
+            Text("Rotate, mirror and crop are for this photo's export only — presets never carry them. Drag inside the frame to move it, drag a corner to resize.")
                 .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 .padding(.horizontal, 18)
             Spacer(minLength: 0)
@@ -546,11 +567,11 @@ struct ProcessView: View {
     }
 
     private func export(_ format: EditPipeline.Format) {
-        guard let dng = engine.dng, let shot = engine.asShot else { return }
+        guard let source = engine.sourceData else { return }
         exporting = true
-        let r = recipe, g = grade(recipe)
+        let r = recipe, g = grade(recipe), isRaw = engine.isRaw
         Task.detached(priority: .userInitiated) {
-            let data = EditPipeline.export(dng: dng, recipe: r, grade: g, asShot: shot, format: format)
+            let data = EditPipeline.export(source: source, isRaw: isRaw, recipe: r, grade: g, format: format)
             var message = "Couldn't export"
             if let data {
                 do {

@@ -38,14 +38,20 @@ struct EditRecipe: Codable, Equatable {
     var mistWhite: Bool = false                // black mist (default) or white mist
     var mistSize: Double = 0.5                 // 0...1
     // Detail
-    var sharpness: Double = 0                  // -0.25...1; below 0 = less than the camera default
+    var sharpness: Double = 0                  // -0.25...1; 0 = no sharpening, below 0 = softer than neutral
     var sharpRadius: Double = 0.5              // 0...1
+    /// Apple's Smart HDR local tone mapping stored in ProRAW files (0 = off, 1 = Apple's default).
+    var smartHDR: Double = 0                   // 0...1
     // Noise reduction — per photo (depends on its ISO), nil = automatic. Never part of a preset.
     var noiseReduction: Double? = nil          // luminance, 0...1
     var colorNoiseReduction: Double? = nil     // colour, 0...1
     // Crop / reframe — per photo, used for export; never part of a preset.
     var crop: CropRect? = nil
     var cropAspect: String? = nil              // locked ratio, e.g. "4:5"; nil = free
+    /// Orientation — per photo, export only, never in a preset. Applied before the crop:
+    /// the photo is mirrored (left ⇄ right) first, then turned clockwise in quarter turns.
+    var rotation: Int = 0                      // 0...3 quarter turns clockwise
+    var mirrored: Bool = false
     /// The look (preset or LUT) a photo was shot with — for display only.
     var lookName: String? = nil
 
@@ -89,6 +95,7 @@ struct EditRecipe: Codable, Equatable {
         r.shadowAmount *= k; r.highlightAmount *= k
         r.mistAmount *= k
         r.sharpness *= k
+        r.smartHDR *= k
         return r
     }
 
@@ -104,6 +111,8 @@ struct EditRecipe: Codable, Equatable {
         r.tint = nil
         r.crop = nil
         r.cropAspect = nil
+        r.rotation = 0
+        r.mirrored = false
         r.noiseReduction = nil
         r.colorNoiseReduction = nil
         return r
@@ -117,7 +126,27 @@ struct EditRecipe: Codable, Equatable {
     }
 }
 
-/// Crop in normalised image coordinates (0…1, origin top-left).
+extension EditRecipe {
+    /// Turn the photo a quarter turn clockwise; the crop frame turns with it.
+    mutating func rotateClockwise() {
+        rotation = (rotation + 1) % 4
+        if let c = crop { crop = CropRect(x: 1 - c.y - c.h, y: c.x, w: c.h, h: c.w) }
+        if let a = cropAspect, a.contains(":") { cropAspect = a.split(separator: ":").reversed().joined(separator: ":") }
+    }
+
+    /// Mirror the photo as it's shown (left ⇄ right); the crop frame mirrors with it.
+    mutating func mirror() {
+        // Mirroring after a turn = mirroring first and turning the other way.
+        mirrored.toggle()
+        rotation = (4 - rotation) % 4
+        if let c = crop { crop = CropRect(x: 1 - c.x - c.w, y: c.y, w: c.w, h: c.h) }
+    }
+
+    /// The photo's orientation is changed (turned or mirrored).
+    var isReoriented: Bool { rotation % 4 != 0 || mirrored }
+}
+
+/// Crop in normalised image coordinates (0…1, origin top-left), on the photo as turned/mirrored.
 struct CropRect: Codable, Equatable {
     var x: Double, y: Double, w: Double, h: Double
     static let full = CropRect(x: 0, y: 0, w: 1, h: 1)
@@ -166,6 +195,9 @@ extension EditRecipe {
         lookName = (try? c.decodeIfPresent(String.self, forKey: .lookName)) ?? nil
         sharpness = v(.sharpness, d.sharpness)
         sharpRadius = v(.sharpRadius, d.sharpRadius)
+        smartHDR = v(.smartHDR, d.smartHDR)
+        rotation = v(.rotation, d.rotation)
+        mirrored = v(.mirrored, d.mirrored)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)) ?? nil
         cropAspect = (try? c.decodeIfPresent(String.self, forKey: .cropAspect)) ?? nil
         noiseReduction = (try? c.decodeIfPresent(Double.self, forKey: .noiseReduction)) ?? nil
@@ -191,7 +223,7 @@ struct EditPreset: Codable, Identifiable, Equatable {
 /// so applying it leaves everything else on the photo alone (like Lightroom's preset checkboxes).
 enum PresetGroup: String, CaseIterable {
     case profile, whiteBalance, exposure, contrast, highlights, shadows, whites, blacks
-    case vibrance, saturation, curves, splitToning, mist, sharpening
+    case vibrance, saturation, curves, splitToning, mist, sharpening, smartHDR
 
     var label: String {
         switch self {
@@ -209,6 +241,7 @@ enum PresetGroup: String, CaseIterable {
         case .splitToning: "Split tone"
         case .mist: "Mist"
         case .sharpening: "Sharpening"
+        case .smartHDR: "Smart HDR"
         }
     }
 
@@ -229,6 +262,7 @@ enum PresetGroup: String, CaseIterable {
         case .splitToning: return r.shadowAmount > 0 || r.highlightAmount > 0
         case .mist: return r.mistAmount > 0
         case .sharpening: return r.sharpness != 0
+        case .smartHDR: return r.smartHDR != 0
         }
     }
 
@@ -250,6 +284,7 @@ enum PresetGroup: String, CaseIterable {
             r.highlightHue = p.highlightHue; r.highlightAmount = p.highlightAmount; r.splitPoint = p.splitPoint
         case .mist: r.mistAmount = p.mistAmount; r.mistWhite = p.mistWhite; r.mistSize = p.mistSize
         case .sharpening: r.sharpness = p.sharpness; r.sharpRadius = p.sharpRadius
+        case .smartHDR: r.smartHDR = p.smartHDR
         }
     }
 
