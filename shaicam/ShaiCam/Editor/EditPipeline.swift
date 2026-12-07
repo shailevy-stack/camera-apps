@@ -774,6 +774,8 @@ final class ProcessEngine: ObservableObject {
     @Published private(set) var isRaw = true
     /// The file carries Apple's Smart HDR local tone map (ProRAW).
     @Published private(set) var hasSmartHDR = false
+    /// What the edit is made from, for the header: PRORAW, RAW, HEIC or JPEG.
+    @Published private(set) var sourceKind = ""
 
     /// The file the edit is made from (RAW or HEIC/JPEG), for export.
     private(set) var sourceData: Data?
@@ -842,6 +844,19 @@ final class ProcessEngine: ObservableObject {
             source = src
             let noise = src.noise
             let smartHDR = src.raw?.isLocalToneMapSupported ?? false
+            let kind: String
+            if isRaw {
+                kind = smartHDR ? "PRORAW" : "RAW"
+            } else {
+                let type: String? = CGImageSourceCreateWithData(data as CFData, nil)
+                    .flatMap { CGImageSourceGetType($0) }.map { $0 as String }
+                switch type {
+                case "public.heic", "public.heif": kind = "HEIC"
+                case "public.jpeg": kind = "JPEG"
+                case "public.png": kind = "PNG"
+                default: kind = "PHOTO"
+                }
+            }
             DispatchQueue.main.async { self.autoNoise = (noise.autoLuma, noise.autoColor) }
             if let developed = src.developed(.neutral) {
                 let size = developed.extent.size
@@ -852,6 +867,7 @@ final class ProcessEngine: ObservableObject {
                 self.sourceData = data
                 self.isRaw = isRaw
                 self.hasSmartHDR = smartHDR
+                self.sourceKind = kind
                 self.asShot = src.asShot
                 self.ready = true
                 completion()

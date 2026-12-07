@@ -101,7 +101,15 @@ struct ProcessView: View {
             .accessibilityLabel("Done")
             CameraButton()
             Spacer()
-            CapsLabel(text: "PROCESS", color: Theme.text, size: 11)
+            // What's being processed: the RAW (ProRAW / sensor RAW) or the HEIC/JPEG.
+            HStack(spacing: 6) {
+                CapsLabel(text: "PROCESS", color: Theme.text, size: 11)
+                if !engine.sourceKind.isEmpty {
+                    CapsLabel(text: engine.sourceKind, color: engine.isRaw ? Theme.text : Theme.accent, size: 9)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .overlay(RoundedRectangle(cornerRadius: 3).stroke(Theme.border))
+                }
+            }
             Spacer()
             Menu {
                 ForEach(EditPipeline.Format.allCases) { f in
@@ -416,10 +424,7 @@ struct ProcessView: View {
 
     private var curvePanel: some View {
         let colors: [Color] = [Theme.text, Color(hex: 0xE5534B), Color(hex: 0x57AB5A), Color(hex: 0x539BF5)]
-        return CurveEditor(points: curveBinding, color: colors[curveChannel])
-            .frame(width: 190, height: 190)
-            .frame(maxWidth: .infinity)                      // the curve sits in the middle of the screen
-            .overlay(alignment: .topLeading) {
+        return HStack(alignment: .top, spacing: 14) {
                 VStack(spacing: 6) {
                     ForEach(0..<4, id: \.self) { i in
                         Button { curveChannel = i } label: {
@@ -437,8 +442,12 @@ struct ProcessView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.leading, 18)
+                // The curve takes the rest of the width.
+                CurveEditor(points: curveBinding, color: colors[curveChannel])
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 190)
             }
+            .padding(.horizontal, 18)
             .padding(.top, 12)
     }
 
@@ -469,9 +478,12 @@ struct ProcessView: View {
     private var presetsPanel: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                presetRow(title: "SAVE PRESET…", accent: true) {
+                // Presets are RAW recipes (white balance, highlight headroom): saved from RAW photos only.
+                presetRow(title: "SAVE PRESET…", subtitle: engine.isRaw ? nil : "From RAW photos only", accent: engine.isRaw) {
                     if basedOnPreset != nil { askUpdateOrNew = true } else { presetName = ""; askPresetName = true }
                 }
+                .disabled(!engine.isRaw)
+                .opacity(engine.isRaw ? 1 : 0.45)
                 ForEach(edits.presets) { p in
                     presetRow(title: p.name.uppercased(),
                               subtitle: profileTitle(p.recipe.profileID)
