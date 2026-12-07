@@ -40,8 +40,9 @@ struct EditRecipe: Codable, Equatable {
     // Detail
     var sharpness: Double = 0                  // -0.25...1; 0 = no sharpening, below 0 = softer than neutral
     var sharpRadius: Double = 0.5              // 0...1
-    /// Apple's Smart HDR local tone mapping stored in ProRAW files (0 = off, 1 = Apple's default).
-    var smartHDR: Double = 0                   // 0...1
+    /// Apple's Smart HDR local tone mapping stored in ProRAW files (1 = Apple's default, 0 = off).
+    /// Mostly lifts shadows (and holds highlights) region by region, like Apple's own photo.
+    var smartHDR: Double = 1                   // 0...1
     // Noise reduction — per photo (depends on its ISO), nil = automatic. Never part of a preset.
     var noiseReduction: Double? = nil          // luminance, 0...1
     var colorNoiseReduction: Double? = nil     // colour, 0...1
@@ -114,7 +115,7 @@ struct EditRecipe: Codable, Equatable {
         r.shadowAmount *= k; r.highlightAmount *= k
         r.mistAmount *= k
         r.sharpness *= k
-        r.smartHDR *= k
+        r.smartHDR = 1 + (r.smartHDR - 1) * k       // neutral is Apple's full amount
         return r
     }
 
@@ -285,7 +286,7 @@ enum PresetGroup: String, CaseIterable {
         case .splitToning: return r.shadowAmount > 0 || r.highlightAmount > 0
         case .mist: return r.mistAmount > 0
         case .sharpening: return r.sharpness != 0
-        case .smartHDR: return r.smartHDR != 0
+        case .smartHDR: return r.smartHDR != n.smartHDR
         }
     }
 

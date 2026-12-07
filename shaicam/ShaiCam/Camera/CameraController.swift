@@ -770,8 +770,8 @@ final class CameraController: NSObject, ObservableObject {
                                          crop: currentZoom, mirror: device?.position == .front)
             options.recipe = recipe
             // Expose the develop to the camera's metering (the live view), for both RAW kinds:
-            // sensor RAW has no Apple rendering, and ProRAW's rendering relies on Smart HDR (off by
-            // default), without which it comes out about as dark as Apple exposed it for the highlights.
+            // sensor RAW has no Apple rendering, and ProRAW dialled down in Smart HDR comes out about
+            // as dark as Apple exposed it for the highlights.
             options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
             options.recoverHighlights = true
             let previewPortrait = videoQueue.sync { (lastFrame?.extent.height ?? 0) >= (lastFrame?.extent.width ?? 1) }

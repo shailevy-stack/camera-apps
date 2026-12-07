@@ -19,7 +19,7 @@ import CoreImage.CIFilterBuiltins
 final class PreviewMatcher {
     static let quantiles = 33
     private static let decay: Float = 0.85
-    private static let version = "v11"  // v11: learns tone shape and colour only, never overall brightness
+    private static let version = "v12"  // v12: Smart HDR on by default; learns shape and colour, not brightness
 
     let key: String
     private(set) var shots: Int

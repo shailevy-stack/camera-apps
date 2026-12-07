@@ -221,16 +221,21 @@ struct ProcessView: View {
         case .light:
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    SliderRow(title: "EXPOSURE", value: $recipe.exposure, range: -4...4, neutral: 0) {
+                    SliderRow(title: "EXPOSURE", value: $recipe.exposure, range: -4...4, neutral: 0, height: 29) {
                         String(format: "%+.2f", $0)
                     }
-                    bipolar("CONTRAST", $recipe.contrast)
-                    bipolar("HIGHLIGHTS", $recipe.highlights)
-                    bipolar("SHADOWS", $recipe.shadows)
-                    bipolar("WHITES", $recipe.whites)
-                    bipolar("BLACKS", $recipe.blacks)
+                    // Apple's local tone mapping, stored in ProRAW files: full by default, dial down to flatten.
+                    SliderRow(title: "SMART HDR", value: $recipe.smartHDR, range: 0...1, neutral: 1,
+                              centered: false, height: 29) { engine.hasSmartHDR ? "\(Int(($0 * 100).rounded()))" : "—" }
+                        .disabled(!engine.hasSmartHDR)
+                        .opacity(engine.hasSmartHDR ? 1 : 0.35)
+                    bipolar("CONTRAST", $recipe.contrast, height: 29)
+                    bipolar("HIGHLIGHTS", $recipe.highlights, height: 29)
+                    bipolar("SHADOWS", $recipe.shadows, height: 29)
+                    bipolar("WHITES", $recipe.whites, height: 29)
+                    bipolar("BLACKS", $recipe.blacks, height: 29)
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 4)
                 Spacer(minLength: 0)
             }
         case .color:
@@ -299,11 +304,6 @@ struct ProcessView: View {
                     SliderRow(title: "RADIUS", value: $recipe.sharpRadius, range: 0...1, neutral: 0.5) {
                         String(format: "%.1f", 0.6 + $0 * 2.4)
                     }
-                    // Apple's local tone map, stored in ProRAW files: off by default.
-                    SliderRow(title: "SMART HDR", value: $recipe.smartHDR, range: 0...1, neutral: 0,
-                              centered: false) { engine.hasSmartHDR ? "\(Int(($0 * 100).rounded()))" : "—" }
-                        .disabled(!engine.hasSmartHDR)
-                        .opacity(engine.hasSmartHDR ? 1 : 0.35)
                     // Noise: automatic for the photo's ISO until moved; double-tap returns to auto.
                     SliderRow(title: "NOISE", value: nrBinding(\.noiseReduction, auto: engine.autoNoise.luma),
                               range: 0...1, neutral: engine.autoNoise.luma, centered: false) {
@@ -451,8 +451,8 @@ struct ProcessView: View {
             .padding(.top, 12)
     }
 
-    private func bipolar(_ title: String, _ value: Binding<Double>) -> some View {
-        SliderRow(title: title, value: value, range: -1...1, neutral: 0) { "\(Int(($0 * 100).rounded()))" }
+    private func bipolar(_ title: String, _ value: Binding<Double>, height: CGFloat = 34) -> some View {
+        SliderRow(title: title, value: value, range: -1...1, neutral: 0, height: height) { "\(Int(($0 * 100).rounded()))" }
     }
 
     private var shotTemp: Double { Double(engine.asShot?.temperature ?? 5500) }
@@ -610,11 +610,13 @@ struct SliderRow: View {
     let neutral: Double
     var centered = true
     var hueTrack = false
+    var height: CGFloat = 34
     let format: (Double) -> String
     @State private var dragStart: Double?
 
     init(title: String, value: Binding<Double>, range: ClosedRange<Double>, neutral: Double,
-         centered: Bool = true, hueTrack: Bool = false, format: @escaping (Double) -> String) {
+         centered: Bool = true, hueTrack: Bool = false, height: CGFloat = 34, format: @escaping (Double) -> String) {
+        self.height = height
         self.title = title
         self._value = value
         self.range = range
@@ -653,7 +655,7 @@ struct SliderRow: View {
                         .frame(width: abs(x - origin), height: 1).offset(x: min(x, origin))
                     Circle().fill(changed ? Theme.text : Theme.muted).frame(width: 11, height: 11).offset(x: x - 5.5)
                 }
-                .frame(width: w, height: 34)
+                .frame(width: w, height: height)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 1)
                     .onChanged { g in
@@ -663,7 +665,7 @@ struct SliderRow: View {
                     }
                     .onEnded { _ in dragStart = nil })
             }
-            .frame(height: 34)
+            .frame(height: height)
             Text(format(value))
                 .font(.system(size: 12, weight: .light).monospacedDigit())
                 .foregroundStyle(changed ? Theme.accent : Theme.muted)

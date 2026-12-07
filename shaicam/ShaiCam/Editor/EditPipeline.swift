@@ -183,9 +183,9 @@ enum EditPipeline {
     //  · above zero: our own luminance sharpening, applied last, at the output size (amount + radius).
     //  · below zero ("softer than neutral"): the micro-detail boost goes the rest of the way down and an
     //    inverse unsharp mask on luminance — L' = L − a·(L − Gσ*L) — lowers fine edge contrast.
-    // ProRAW files also carry Apple's Smart HDR local tone map (a Clarity-like local contrast map) that
-    // the RAW engine applies by default. It's off unless the Smart HDR slider asks for it (0…1 of
-    // Apple's amount). All of it is deterministic, so preview, capture and export agree.
+    // ProRAW files also carry Apple's Smart HDR local tone map, which lifts shadows and holds highlights
+    // region by region. It's on at Apple's amount by default (the live view shows it too); the Smart HDR
+    // slider (Light tab) dials it down to off. All of it is deterministic, so preview, capture and export agree.
 
     /// Per-filter defaults, read before anything is changed.
     private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float, ltm: Float)] = [:]
