@@ -148,8 +148,16 @@ final class FrameStack {
     var crop: CGFloat = 1
     var mirror = false
     var focal: Int?
-    /// Multiple exposure: separate presses merged with this blend instead of confetti.
-    var blend: MultiBlend?
+    /// Multiple exposure: `exposures` complete exposures (each one frame, a CONFETTI stack or a LIVE ND
+    /// run, as the plan says), each merged on its own first, then combined with `blend`.
+    var exposures = 1
+    var blend: MultiBlend = .average
+    /// Seconds between the end of one exposure and the start of the next.
+    var gap: Double = 0.5
+    private(set) var exposuresDone = 0
+    /// The combined exposures so far, and a finished exposure's buffer kept for the next one.
+    private var outer: CVPixelBuffer?
+    private var reuse: CVPixelBuffer?
     let log = Debug.Log()
 
     /// Multiple exposure. mode 0: a·wa + b·wb; 1: per-channel max; 2: per-channel min.
@@ -192,7 +200,7 @@ final class FrameStack {
         let w = Int(e.width), h = Int(e.height)
         if acc == nil {
             log.add(String(format: "video frames %dx%d  push %+.2f", w, h, plan.push))
-            guard let a = Self.makeBuffer(w, h) else { return false }
+            guard let a = freshBuffer(w, h) else { return false }
             render(image, into: a)
             acc = a
             added = 1
@@ -258,58 +266,101 @@ final class FrameStack {
         let w = Int(e.width), h = Int(e.height)
 
         if acc == nil {
-            guard let a = Self.makeBuffer(w, h) else { return false }
+            guard let a = freshBuffer(w, h) else { return false }
             render(image, into: a)
             acc = a
             added = 1
             return true
         }
         guard let a = acc, CVPixelBufferGetWidth(a) == w, CVPixelBufferGetHeight(a) == h,
-              let kernel = Self.scatter, let merge = Self.multiMerge else { return false }      // turned mid-stack: skip that frame
+              let kernel = Self.scatter else { return false }      // turned mid-stack: skip that frame
         if spare == nil { spare = Self.makeBuffer(w, h) }
         guard let out = spare else { return false }
         added += 1
         let accImage = CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear])
-        let mixed: CIImage?
-        if let blend {
-            // AVERAGE keeps a running mean (frame k counts 1/k), ADD sums, LIGHT / DARK keep the max / min.
-            let k = Float(added)
-            switch blend {
-            case .average: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(0), (k - 1) / k, 1 / k])
-            case .add: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(0), Float(1), Float(1)])
-            case .lighten: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(1), Float(1), Float(1)])
-            case .darken: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(2), Float(1), Float(1)])
-            }
-        } else {
-            mixed = kernel.apply(extent: accImage.extent, arguments: [accImage, image, Float(added), seed])
-        }
-        guard let mixed else { return false }
+        guard let mixed = kernel.apply(extent: accImage.extent, arguments: [accImage, image, Float(added), seed]) else { return false }
         render(mixed, into: out)
         spare = a
         acc = out
         return true
     }
 
+    /// LIVE ND: the iPhone's video processing lifts dark tones, so a sensor-math push overshoots.
+    /// Match the average to what the correctly exposed viewfinder showed instead.
+    private func matchedLiveND(_ input: CIImage) -> CIImage {
+        guard plan.video, refMean > 0.0005 else { return input }
+        let m = ErrorDeveloper.meanLuma(input)
+        guard m > 0.0005 else { return input }
+        let trim = log2(refMean / m).clamped(to: -4...4)
+        let f = CIFilter.exposureAdjust()
+        f.inputImage = input
+        f.ev = Float(trim)
+        log.add(String(format: "live nd match  viewfinder mean %.4f  stack mean %.4f  trim %+.2f", refMean, m, trim))
+        return f.outputImage ?? input
+    }
+
+    /// Multiple exposure, on the queue that fed this exposure's frames: the exposure just taken is
+    /// complete; blend it into the ones before and start the next one empty.
+    func closeExposure() {
+        guard let a = acc, added > 0 else { return }
+        let w = CVPixelBufferGetWidth(a), h = CVPixelBufferGetHeight(a)
+        let image = matchedLiveND(CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear]))
+        acc = nil
+        added = 0
+        reuse = a
+        var merged = image
+        if let o = outer {
+            guard CVPixelBufferGetWidth(o) == w, CVPixelBufferGetHeight(o) == h, let merge = Self.multiMerge else {
+                log.add("exposure \(exposuresDone + 1) skipped (phone turned)")
+                return
+            }
+            let n = Float(exposuresDone + 1)
+            let prev = CIImage(cvPixelBuffer: o, options: [.colorSpace: ErrorDeveloper.linear])
+            // AVERAGE keeps a running mean (exposure n counts 1/n), ADD sums, LIGHT / DARK keep the max / min.
+            let args: [Any]
+            switch blend {
+            case .average: args = [prev, image, Float(0), (n - 1) / n, 1 / n]
+            case .add: args = [prev, image, Float(0), Float(1), Float(1)]
+            case .lighten: args = [prev, image, Float(1), Float(1), Float(1)]
+            case .darken: args = [prev, image, Float(2), Float(1), Float(1)]
+            }
+            guard let m = merge.apply(extent: prev.extent, arguments: args) else { return }
+            merged = m
+        }
+        if spare == nil || CVPixelBufferGetWidth(spare!) != w || CVPixelBufferGetHeight(spare!) != h {
+            spare = Self.makeBuffer(w, h)
+        }
+        guard let out = spare else { return }
+        render(merged, into: out)
+        spare = outer
+        outer = out
+        exposuresDone += 1
+        log.add(String(format: "exposure %d/%d blended (%@)", exposuresDone, exposures, blend.rawValue))
+    }
+
+    /// A buffer for the first frame of an exposure: the last finished exposure's, if it fits.
+    private func freshBuffer(_ w: Int, _ h: Int) -> CVPixelBuffer? {
+        if let r = reuse, CVPixelBufferGetWidth(r) == w, CVPixelBufferGetHeight(r) == h {
+            reuse = nil
+            return r
+        }
+        return Self.makeBuffer(w, h)
+    }
+
     /// Develop queue only: the finished HEIC.
     func finish() -> Result {
-        guard let a = acc else { return Result(heic: nil, firstDNG: nil, thumbnail: nil, review: nil) }
-        var image = CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear])
-        // LIVE ND: the iPhone's video processing lifts dark tones, so a sensor-math push overshoots.
-        // Match the average to what the correctly exposed viewfinder showed instead.
-        if plan.video, refMean > 0.0005 {
-            let m = ErrorDeveloper.meanLuma(image)
-            if m > 0.0005 {
-                let trim = log2(refMean / m).clamped(to: -4...4)
-                let f = CIFilter.exposureAdjust()
-                f.inputImage = image
-                f.ev = Float(trim)
-                image = f.outputImage ?? image
-                log.add(String(format: "live nd match  viewfinder mean %.4f  stack mean %.4f  trim %+.2f", refMean, m, trim))
-            }
+        var image: CIImage
+        if exposures > 1 {
+            closeExposure()
+            guard let o = outer else { return Result(heic: nil, firstDNG: nil, thumbnail: nil, review: nil) }
+            image = CIImage(cvPixelBuffer: o, options: [.colorSpace: ErrorDeveloper.linear])
+        } else {
+            guard let a = acc else { return Result(heic: nil, firstDNG: nil, thumbnail: nil, review: nil) }
+            image = matchedLiveND(CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear]))
         }
         // Before the look: this is what the editor starts from (the master).
         var master: Data?
-        if keepMaster && plan.frames > 1 {
+        if keepMaster && isStack {
             master = try? ErrorDeveloper.context.openEXRRepresentation(of: image, options: [:])
             log.add(String(format: "master EXR %.1f MB", Double(master?.count ?? 0) / 1_000_000))
         }
@@ -317,7 +368,7 @@ final class FrameStack {
         log.add("look \(mode.rawValue)  final mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
         let thumb = ErrorDeveloper.makeThumbnail(image)
         let review = ErrorDeveloper.makeThumbnail(image, size: 1400)
-        log.add("final \(added) frames  mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
+        log.add("final \(exposures > 1 ? exposuresDone : added) \(exposures > 1 ? "exposures" : "frames")  mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
         log.save(image: image)
 
         // Keep the first frame's EXIF (lens, the real ISO and shutter), pixels are already upright,
@@ -348,18 +399,22 @@ final class FrameStack {
             of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
             options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: Self.jpegQuality])
         log.add(String(format: "saved JPEG %.1f MB (quality %.2f)", Double(jpeg?.count ?? 0) / 1_000_000, Self.jpegQuality))
-        return Result(heic: jpeg, firstDNG: keepMaster && plan.frames == 1 ? firstDNG : nil,
+        return Result(heic: jpeg, firstDNG: keepMaster && !isStack ? firstDNG : nil,
                       master: master, thumbnail: thumb, review: review)
     }
 
     /// RAW on: single frames save their DNG (to Photos and as the editor's master), stacks a linear EXR master.
     var keepMaster = false
+    /// More than one frame went into the picture (a stack or a multiple exposure).
+    var isStack: Bool { plan.frames > 1 || exposures > 1 }
     static let jpegQuality: Double = 0.85
 
     var note: String {
-        if let blend {
-            return String(format: "errorcam multiple exposure %d/%d %@ interval %.2fs depth %.1f ev %+.1f push %+.2f eff ISO %.0f look %@",
-                          added, plan.frames, blend.rawValue, plan.interval, depth, ev, plan.push, plan.effectiveISO, mode.stock)
+        if exposures > 1 {
+            return String(format: "errorcam multiple exposure %d/%d %@ each %@ %d frames span %.3fs depth %.1f ev %+.1f push %+.2f eff ISO %.0f look %@",
+                          exposuresDone, exposures, blend.rawValue,
+                          plan.video ? "live-nd" : (plan.frames > 1 ? "confetti" : "single"), plan.frames, plan.span,
+                          depth, ev, plan.push, plan.effectiveISO, mode.stock)
         }
         return String(format: "errorcam depth %.1f ev %+.1f push %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
                depth, ev, plan.push, plan.effectiveISO, added, plan.frames, plan.span,

@@ -115,7 +115,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     // videoQueue only
     /// LIVE ND in progress: frames at or after `from` go into the stack.
-    private var collector: (stack: FrameStack, from: CMTime, needed: Int)?
+    private var collector: (stack: FrameStack, from: CMTime, needed: Int, exposure: Int)?
     private var liveNDSeen = 0
     /// Average linear brightness of the viewfinder (correctly exposed, EXP.COMP included) — LIVE ND's target.
     private var viewfinderMean: Double = 0
@@ -585,17 +585,16 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     func capture() {
         guard !exposing else { errorMessage = CamError.busy.localizedDescription; return }
-        guard var plan, let sceneK else { errorMessage = "ERR still metering"; return }
+        guard let plan, let sceneK else { errorMessage = "ERR still metering"; return }
+        // Multiple exposure: each exposure is a whole errorcam exposure (one frame, CONFETTI or LIVE ND).
         let multi = multiCount > 1
-        if multi {
-            // Each exposure of a multiple is one frame; a long shutter (a stack itself) can't be one.
-            guard !plan.stacked else { errorMessage = "ERR MULTI needs a single-frame shutter (\(ErrorCamera.shutterText(limits.maxDuration)) or faster)"; return }
-            plan.frames = multiCount
-            plan.interval = max(multiInterval, plan.duration)
-        }
         let k = sceneK * pow(2, ev)
         let stack = FrameStack(plan: plan, k: k, mode: mode, depth: depth, ev: ev)
-        if multi { stack.blend = multiBlend }
+        if multi {
+            stack.exposures = multiCount
+            stack.blend = multiBlend
+            stack.gap = multiInterval
+        }
         stack.mirror = isFront
         stack.keepMaster = saveRaw
         if let id = currentLensID, !isFront, let lens = lenses.first(where: { $0.id == id }) {
@@ -605,7 +604,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
         processingCount += 1
         exposing = true
-        status = plan.stacked ? "EXPOSE 00/\(plan.frames)" : "EXPOSE"
+        status = Self.exposeStatus(exposure: 0, of: stack.exposures, frame: 0, of: plan.stacked ? plan.frames : 1)
 
         sessionQueue.async { [self] in
             guard configured, let d = device else { endCapture(); fail(CamError.noCamera); return }
@@ -636,26 +635,34 @@ final class ErrorCamera: NSObject, ObservableObject {
                 stack.refMean = videoQueue.sync { viewfinderMean }
                 stack.log.add("live nd  slot \(fits ? "locked" : "NOT supported") 1/\(Int(1 / liveNDFrame))s")
                 setCustom(d, iso: plan.iso, duration: plan.duration) { [weak self] sync in
-                    self?.videoQueue.async { self?.collector = (stack, sync, plan.frames) }
+                    self?.videoQueue.async { self?.collector = (stack, sync, plan.frames, 0) }
                 }
                 d.unlockForConfiguration()
                 return
             }
             setCustom(d, iso: plan.iso, duration: plan.duration) { [weak self] _ in
                 // The sensor now runs at the capture exposure.
-                self?.sessionQueue.async { self?.fire(index: 0, stack: stack, start: Date()) }
+                self?.sessionQueue.async { self?.fire(index: 0, exposure: 0, stack: stack, start: Date()) }
             }
             d.unlockForConfiguration()
         }
     }
 
-    /// sessionQueue: take frame `index` of the plan, at its slot in the shutter span.
-    private func fire(index: Int, stack: FrameStack, start: Date) {
+    /// "EXPOSE", "EXPOSE 03/12", "EXPOSE 2/3", "EXPOSE 2/3 · 03/12" (exposure of a multiple · frame).
+    static func exposeStatus(exposure: Int, of exposures: Int, frame: Int, of frames: Int) -> String {
+        var parts: [String] = []
+        if exposures > 1 { parts.append("\(exposure + 1)/\(exposures)") }
+        if frames > 1 { parts.append(String(format: "%02d/%02d", frame, frames)) }
+        return parts.isEmpty ? "EXPOSE" : "EXPOSE " + parts.joined(separator: " · ")
+    }
+
+    /// sessionQueue: take frame `index` of exposure `exposure`, at its slot in the shutter span.
+    private func fire(index: Int, exposure: Int, stack: FrameStack, start: Date) {
         let plan = stack.plan
         let due = start.addingTimeInterval(plan.interval * Double(index))
         let wait = due.timeIntervalSinceNow
         if wait > 0.002 {
-            sessionQueue.asyncAfter(deadline: .now() + wait) { self.fire(index: index, stack: stack, start: start) }
+            sessionQueue.asyncAfter(deadline: .now() + wait) { self.fire(index: index, exposure: exposure, stack: stack, start: start) }
             return
         }
         guard let format = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
@@ -666,8 +673,10 @@ final class ErrorCamera: NSObject, ObservableObject {
         settings.photoQualityPrioritization = .speed
         let id = settings.uniqueID
         let total = plan.frames
+        let exposures = stack.exposures
+        let lastExposure = exposure == exposures - 1
         DispatchQueue.main.async {
-            self.status = total > 1 ? String(format: "EXPOSE %02d/%02d", index + 1, total) : "EXPOSE"
+            self.status = Self.exposeStatus(exposure: exposure, of: exposures, frame: index + 1, of: total)
         }
         let delegate = FrameDelegate(
             willCapture: { [weak self] in self?.blink() },
@@ -675,8 +684,10 @@ final class ErrorCamera: NSObject, ObservableObject {
                 self?.developQueue.async {
                     let ok = stack.add(dng: dng, metadata: metadata)
                     if !ok { DispatchQueue.main.async { self?.errorMessage = "ERR frame \(index + 1) skipped" } }
-                    if index == total - 1 {
+                    if index == total - 1 && lastExposure {
                         self?.finish(stack)
+                    } else if index == total - 1 {
+                        stack.closeExposure()
                     } else {
                         DispatchQueue.main.async {      // frames left to develop once exposing is over
                             if self?.status?.hasPrefix("DEVELOP") == true {
@@ -696,7 +707,10 @@ final class ErrorCamera: NSObject, ObservableObject {
                         return
                     }
                     if index + 1 < total {
-                        self.fire(index: index + 1, stack: stack, start: start)
+                        self.fire(index: index + 1, exposure: exposure, stack: stack, start: start)
+                    } else if !lastExposure {
+                        // Next exposure of the multiple, after the gap.
+                        self.fire(index: 0, exposure: exposure + 1, stack: stack, start: Date().addingTimeInterval(stack.gap))
                     } else {
                         self.endCapture()
                     }
@@ -739,7 +753,7 @@ final class ErrorCamera: NSObject, ObservableObject {
             do {
                 let id = try await PhotoSaver.save(dng: result.firstDNG, graded: heic)
                 if let id {
-                    let info = MasterInfo(kind: stack.plan.video ? "video" : (stack.plan.frames > 1 ? "stack" : "dng"),
+                    let info = MasterInfo(kind: stack.plan.video ? "video" : (stack.isStack ? "stack" : "dng"),
                                           push: stack.usedPush, mode: stack.mode.rawValue,
                                           crop: Double(stack.crop), mirror: stack.mirror)
                     if let dng = result.firstDNG { MasterStore.save(assetID: id, data: dng, info: info) }
@@ -841,14 +855,24 @@ extension ErrorCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     /// videoQueue: one LIVE ND frame. Rendered into the stack right away (the buffer is reused).
-    private func collectLiveND(_ frame: CIImage, _ c: (stack: FrameStack, from: CMTime, needed: Int)) {
+    private func collectLiveND(_ frame: CIImage, _ c: (stack: FrameStack, from: CMTime, needed: Int, exposure: Int)) {
         liveNDSeen += 1
         if !c.stack.addVideo(frame) { c.stack.log.add("video frame \(liveNDSeen) skipped") }
         let n = liveNDSeen
-        DispatchQueue.main.async { self.status = String(format: "EXPOSE %02d/%02d", n, c.needed) }
+        DispatchQueue.main.async {
+            self.status = Self.exposeStatus(exposure: c.exposure, of: c.stack.exposures, frame: n, of: c.needed)
+        }
         guard n >= c.needed else { return }
         collector = nil
         liveNDSeen = 0
+        if c.exposure + 1 < c.stack.exposures {
+            // Multiple exposure: this run is one exposure; the next starts after the gap, same settings.
+            c.stack.closeExposure()
+            videoQueue.asyncAfter(deadline: .now() + c.stack.gap) {
+                self.collector = (c.stack, .zero, c.needed, c.exposure + 1)
+            }
+            return
+        }
         sessionQueue.async { self.endCapture() }
         developQueue.async { self.finish(c.stack) }
     }
