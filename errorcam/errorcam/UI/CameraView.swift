@@ -151,15 +151,19 @@ private struct Header: View {
             Text(camera.sceneK == nil ? "METERING…" : sceneText)
                 .font(Mono.font(10))
                 .foregroundStyle(camera.sceneK == nil ? Theme.accent : Theme.muted)
+            // A multiple exposure is baked into the JPG: no RAW, whatever the switch says.
+            let multi = camera.multiCount > 1
+            let raw = camera.saveRaw && !multi
             Button { camera.saveRaw.toggle() } label: {
-                Text(camera.saveRaw ? "[RAW+JPG]" : "[JPG]")
+                Text(raw ? "[RAW+JPG]" : "[JPG]")
                     .font(Mono.font(11, bold: true))
-                    .foregroundStyle(camera.saveRaw ? Theme.text : Theme.muted)
+                    .foregroundStyle(raw ? Theme.text : (multi ? Theme.accent : Theme.muted))
                     .frame(minHeight: 40)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(camera.saveRaw ? "Saving RAW and JPG" : "Saving JPG only")
+            .disabled(multi)
+            .accessibilityLabel(multi ? "Multiple exposure: saving JPG only" : (raw ? "Saving RAW and JPG" : "Saving JPG only"))
             Button { camera.toggleFront() } label: {
                 Text(camera.isFront ? "[FRONT]" : "[BACK]")
                     .font(Mono.font(11, bold: true))

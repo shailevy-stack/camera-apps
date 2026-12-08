@@ -596,7 +596,8 @@ final class ErrorCamera: NSObject, ObservableObject {
             stack.gap = multiInterval
         }
         stack.mirror = isFront
-        stack.keepMaster = saveRaw
+        // A multiple exposure is baked into the JPG; keeping its master is switched off for now.
+        stack.keepMaster = saveRaw && (!multi || FrameStack.multiKeepsMaster)
         if let id = currentLensID, !isFront, let lens = lenses.first(where: { $0.id == id }) {
             stack.crop = lens.zoom
             stack.focal = lens.focal
