@@ -596,8 +596,11 @@ final class ErrorCamera: NSObject, ObservableObject {
             stack.gap = multiInterval
         }
         stack.mirror = isFront
-        // A multiple exposure is baked into the JPG; keeping its master is switched off for now.
-        stack.keepMaster = saveRaw && (!multi || FrameStack.multiKeepsMaster)
+        // RAW means a real DNG: only a single frame has one. Multiples and long-shutter stacks are
+        // baked into the JPG (their linear masters are 50–100 MB; switched off for now).
+        stack.keepMaster = saveRaw
+            && (!multi || FrameStack.multiKeepsMaster)
+            && (!plan.stacked || FrameStack.stacksKeepMaster)
         if let id = currentLensID, !isFront, let lens = lenses.first(where: { $0.id == id }) {
             stack.crop = lens.zoom
             stack.focal = lens.focal

@@ -408,6 +408,9 @@ final class FrameStack {
     /// Multiple exposures keep no master (Shai, 2026-12-08: multi is baked into the final JPG).
     /// The code path works; flip this to bring the merged linear master back.
     static let multiKeepsMaster = false
+    /// Long-shutter stacks (CONFETTI / LIVE ND) keep no master either (Shai, 2026-12-08: too heavy for a
+    /// phone camera; RAW should only mean a real DNG). Flip to bring the EXR master back.
+    static let stacksKeepMaster = false
     /// More than one frame went into the picture (a stack or a multiple exposure).
     var isStack: Bool { plan.frames > 1 || exposures > 1 }
     static let jpegQuality: Double = 0.85
