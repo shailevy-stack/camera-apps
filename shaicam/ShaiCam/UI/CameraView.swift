@@ -315,10 +315,11 @@ private struct TopBar: View {
                     Text("Sensor RAW · 12 MP · fast, less range").tag(RawMode.bayer)
                 }
             } label: {
+                // A multiple exposure is baked into the HEIC: no RAW is kept, so don't say RAW.
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(camera.rawMode == .proRAW ? "PRORAW" : "RAW")
+                    Text(camera.multiCount > 1 ? "MULTI" : (camera.rawMode == .proRAW ? "PRORAW" : "RAW"))
                         .font(.system(size: 11, weight: .semibold)).tracking(1.5)
-                        .foregroundStyle(Theme.text)
+                        .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.text)
                     Text(camera.rawMode == .proRAW ? "48 MP" : "12 MP")
                         .font(.system(size: 11)).tracking(0.9)
                         .foregroundStyle(Theme.secondary)
@@ -336,9 +337,9 @@ private struct TopBar: View {
                     ForEach(HeicSize.allCases) { Text("HEIC \($0.rawValue)").tag($0) }
                 }
             } label: {
-                Text(camera.saveMode.rawValue.uppercased())
+                Text(camera.multiCount > 1 ? "HEIC ONLY" : camera.saveMode.rawValue.uppercased())
                     .font(.system(size: 11)).tracking(0.9)
-                    .foregroundStyle(Theme.secondary)
+                    .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
                     .frame(height: 44)
             }
 
@@ -357,10 +358,6 @@ private struct TopBar: View {
                     Label("Look Manager…", systemImage: "square.stack.3d.up")
                 }
                 Toggle("Grid", isOn: $showGrid)
-                Picker("Multiple exposure blend", selection: $camera.multiBlend) {
-                    ForEach(MultiBlend.allCases) { b in Text(b.label).tag(b) }
-                }
-                .pickerStyle(.menu)
                 Section("Preview match · learned from \(camera.matchShots) shots") {
                     Button("Reset preview match", role: .destructive) { camera.resetMatch() }
                 }
@@ -702,16 +699,20 @@ private struct BottomBar: View {
 
 // MARK: - Multiple exposure panel
 
-/// Takes the lower screen: exposures on top, interval below. Closes with ✕ or a tap elsewhere.
+/// Takes the lower screen: exposures, interval, blend. Closes with ✕ or a tap elsewhere.
 private struct MultiPanel: View {
     @EnvironmentObject private var camera: CameraController
     let close: () -> Void
     private static let intervals: [Double] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0]
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             HStack {
                 CapsLabel(text: "MULTI")
+                if camera.multiCount > 1 {
+                    Text("saved as HEIC only · no RAW")
+                        .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                }
                 Spacer()
                 Button(action: close) {
                     Image(systemName: "xmark").font(.system(size: 14, weight: .light))
@@ -734,6 +735,14 @@ private struct MultiPanel: View {
                     }
                 }
                 CapsLabel(text: "SEC")
+            }
+            .opacity(camera.multiCount > 1 ? 1 : 0.35)
+            .disabled(camera.multiCount == 1)
+
+            HStack(spacing: 6) {
+                ForEach(MultiBlend.allCases) { b in
+                    chip(b.short, selected: camera.multiBlend == b) { camera.multiBlend = b }
+                }
             }
             .opacity(camera.multiCount > 1 ? 1 : 0.35)
             .disabled(camera.multiCount == 1)
