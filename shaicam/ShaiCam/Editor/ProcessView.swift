@@ -372,7 +372,7 @@ struct ProcessView: View {
     }
 
     private var cropPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(Self.cropRatios, id: \.self) { a in
@@ -418,6 +418,7 @@ struct ProcessView: View {
                 Button {
                     editCrop()
                     recipe.crop = nil; recipe.cropAspect = nil; recipe.rotation = 0; recipe.mirrored = false
+                    recipe.straighten = 0
                 } label: {
                     Text("RESET").font(.system(size: 11, weight: .medium)).tracking(1)
                 }
@@ -425,12 +426,17 @@ struct ProcessView: View {
             .labelStyle(.titleAndIcon)
             .foregroundStyle(Theme.text)
             .padding(.horizontal, 18)
-            Text("Rotate, mirror and crop are for this photo's export only — presets never carry them. Drag inside the frame to move it, drag a corner to resize.")
+            // Small tilts; the picture crops in by itself so no corners go empty. Double-tap: level.
+            SliderRow(title: "STRAIGHTEN",
+                      value: Binding(get: { recipe.straighten },
+                                     set: { v in editCrop(); recipe.straighten = abs(v) < 0.05 ? 0 : v }),
+                      range: -45...45, neutral: 0) { String(format: "%+.1f°", $0) }
+            Text("This photo's export only — presets never carry it. Drag inside the frame to move it, a corner to resize.")
                 .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 .padding(.horizontal, 18)
             Spacer(minLength: 0)
         }
-        .padding(.top, 14)
+        .padding(.top, 12)
     }
 
     private var curveBinding: Binding<[CurvePoint]> {

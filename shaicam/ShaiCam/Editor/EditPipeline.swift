@@ -349,7 +349,7 @@ enum EditPipeline {
                       width: c.w * e.width, height: c.h * e.height).integral.intersection(e)
     }
 
-    /// The photo turned and mirrored as the recipe says (before the crop), with its origin at zero.
+    /// The photo turned, mirrored and straightened as the recipe says (before the crop), with its origin at zero.
     static func oriented(_ input: CIImage, _ r: EditRecipe) -> CIImage {
         guard r.isReoriented else { return input }
         var img = input
@@ -361,7 +361,31 @@ enum EditPipeline {
         default: break
         }
         let e = img.extent
-        return img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        img = img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        return straightened(img, degrees: r.straighten)
+    }
+
+    /// Turned by a few degrees (positive = clockwise) and cropped to the largest rectangle of the same
+    /// shape that fits inside, so no empty corners show. Origin at zero.
+    static func straightened(_ input: CIImage, degrees: Double) -> CIImage {
+        guard abs(degrees) > 0.01 else { return input }
+        let e = input.extent
+        let a: Double = abs(degrees) * Double.pi / 180
+        let c: Double = cos(a)
+        let s: Double = sin(a)
+        let W = Double(e.width)
+        let H = Double(e.height)
+        let k: Double = min(W / (W * c + H * s), H / (W * s + H * c))
+        let w = CGFloat((W * k).rounded(.down))
+        let h = CGFloat((H * k).rounded(.down))
+        let cx = e.midX
+        let cy = e.midY
+        // Core Image's y points up: a clockwise turn on screen is a negative angle here.
+        let angle = CGFloat(-degrees * Double.pi / 180)
+        let t = CGAffineTransform(translationX: cx, y: cy).rotated(by: angle).translatedBy(x: -cx, y: -cy)
+        let turned = input.clampedToExtent().transformed(by: t)
+        let rect = CGRect(x: (cx - w / 2).rounded(), y: (cy - h / 2).rounded(), width: w, height: h)
+        return turned.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
     /// Orientation, then the crop: how the photo is shown and exported.
