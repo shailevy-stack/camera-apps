@@ -17,6 +17,16 @@ enum MultiBlend: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// On the MULTI panel's chips (same names as errorcam).
+    var short: String {
+        switch self {
+        case .average: "AVG"
+        case .add: "ADD"
+        case .lighten: "LIGHT"
+        case .darken: "DARK"
+        }
+    }
+
     var label: String {
         switch self {
         case .average: "Average · film"

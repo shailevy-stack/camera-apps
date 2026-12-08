@@ -405,6 +405,9 @@ final class FrameStack {
 
     /// RAW on: single frames save their DNG (to Photos and as the editor's master), stacks a linear EXR master.
     var keepMaster = false
+    /// Multiple exposures keep no master (Shai, 2026-12-08: multi is baked into the final JPG).
+    /// The code path works; flip this to bring the merged linear master back.
+    static let multiKeepsMaster = false
     /// More than one frame went into the picture (a stack or a multiple exposure).
     var isStack: Bool { plan.frames > 1 || exposures > 1 }
     static let jpegQuality: Double = 0.85
