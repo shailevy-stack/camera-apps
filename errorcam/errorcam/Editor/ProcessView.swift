@@ -41,6 +41,9 @@ final class ProcessModel: ObservableObject {
         return e.width / e.height
     }
 
+    /// Width ÷ height as shown: a quarter turn swaps them (straightening keeps the shape).
+    var shownAspect: CGFloat { recipe.rotation % 2 == 1 ? 1 / imageAspect : imageAspect }
+
     func load() {
         EditPipeline.loadBase(asset: asset) { [weak self] base in
             guard let self else { return }
@@ -169,6 +172,8 @@ struct ProcessView: View {
     @State private var tab: EditTab = .light
     @State private var showOriginal = false
     @State private var curveChannel = 0
+    /// In the CROP tab: showing the cropped result ([CROP] pressed) instead of the frame over the whole photo.
+    @State private var cropApplied = false
 
     init(asset: PHAsset) {
         _model = StateObject(wrappedValue: ProcessModel(asset: asset))
@@ -185,7 +190,10 @@ struct ProcessView: View {
         .background(Theme.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear { model.load() }
-        .onChange(of: tab) { _, t in model.showWholeFrame = t == .crop }
+        .onChange(of: tab) { _, t in
+            cropApplied = false
+            model.showWholeFrame = t == .crop
+        }
         .overlay(alignment: .top) {
             if let m = model.message {
                 Text(m)
@@ -237,9 +245,10 @@ struct ProcessView: View {
                 } else {
                     Text("DEVELOPING…").font(Mono.font(12, bold: true)).foregroundStyle(Theme.muted)
                 }
-                if tab == .crop, model.image != nil {
-                    CropOverlay(crop: Binding(get: { model.recipe.crop ?? .full }, set: { model.recipe.crop = $0 }),
-                                aspect: aspectValue, imageAspect: model.imageAspect, bounds: geo.size)
+                if tab == .crop, !cropApplied, model.image != nil {
+                    CropOverlay(crop: Binding(get: { model.recipe.crop ?? .full },
+                                              set: { model.recipe.crop = $0.isFull ? nil : $0 }),
+                                aspect: aspectValue, imageAspect: model.shownAspect, bounds: geo.size)
                 }
                 if showOriginal {
                     VStack { HStack { CapsLabel(text: "ORIGINAL", color: Theme.text); Spacer() }; Spacer() }.padding(10)
@@ -262,7 +271,7 @@ struct ProcessView: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { _ in showOriginal = true }
                 .onEnded { _ in showOriginal = false },
-                     including: tab == .crop ? .subviews : .all)
+                     including: tab == .crop && !cropApplied ? .subviews : .all)
         }
     }
 
@@ -304,6 +313,11 @@ struct ProcessView: View {
                 SliderRow(title: "VIBRANCE", value: $model.recipe.vibrance)
                 SliderRow(title: "SATURATION", value: $model.recipe.saturation)
                 HStack {
+                    CapsLabel(text: "INVERT")
+                    Spacer()
+                    BoxedSegments(options: [false, true], selection: $model.recipe.invert) { $0 ? "NEGATIVE" : "OFF" }
+                }
+                HStack {
                     CapsLabel(text: "LOOK")
                     Spacer()
                     BoxedSegments(options: ["", "COL", "B&W", "NONE"],
@@ -338,12 +352,33 @@ struct ProcessView: View {
             VStack(alignment: .leading, spacing: 12) {
                 CapsLabel(text: "RATIO")
                 ScrollView(.horizontal, showsIndicators: false) {
-                    BoxedSegments(options: ["FREE", "ORIG", "1:1", "4:5", "3:4", "2:3", "16:9", "9:16"],
-                                  selection: Binding(get: { model.recipe.cropAspect ?? "FREE" },
-                                                     set: { setAspect($0) })) { $0 }
+                    BoxedSegments(options: Self.ratios,
+                                  selection: Binding(get: { shownRatio }, set: { editCrop(); setAspect($0) })) { $0 }
                 }
-                Button("[RESET CROP]") { model.recipe.crop = nil; model.recipe.cropAspect = nil }
-                    .font(Mono.font(11, bold: true)).foregroundStyle(Theme.muted)
+                SliderRow(title: "STRAIGHTEN",
+                          value: Binding(get: { model.recipe.straighten },
+                                         set: { v in editCrop(); model.recipe.straighten = abs(v) < 0.05 ? 0 : v }),
+                          range: -45...45, format: "%+.1f°")
+                HStack(spacing: 14) {
+                    Button("[ROTATE]") { editCrop(); model.recipe.rotateClockwise() }
+                    Button("[MIRROR]") { editCrop(); model.recipe.mirror() }
+                    Spacer()
+                    // Show the cropped picture, and back to the frame.
+                    Button(cropApplied ? "[EDIT]" : "[CROP]") {
+                        cropApplied.toggle()
+                        model.showWholeFrame = !cropApplied
+                    }
+                    .foregroundStyle(Theme.accent)
+                    Button("[RESET]") {
+                        editCrop()
+                        model.recipe.crop = nil; model.recipe.cropAspect = nil
+                        model.recipe.rotation = 0; model.recipe.mirrored = false; model.recipe.straighten = 0
+                    }
+                    .foregroundStyle(Theme.muted)
+                }
+                .font(Mono.font(11, bold: true))
+                .foregroundStyle(Theme.text)
+                .buttonStyle(.plain)
             }
         }
     }
@@ -376,11 +411,28 @@ struct ProcessView: View {
         }
     }
 
+    private static let ratios = ["FREE", "ORIG", "1:1", "4:5", "3:4", "2:3", "16:9", "9:16"]
+
+    /// The ratio button that lights up: a turned "4:5" is "5:4", which isn't a button, so its partner lights.
+    private var shownRatio: String {
+        let a = model.recipe.cropAspect ?? "FREE"
+        if Self.ratios.contains(a) { return a }
+        let flipped = a.split(separator: ":").reversed().joined(separator: ":")
+        return Self.ratios.contains(flipped) ? flipped : a
+    }
+
+    /// Back to the frame over the whole photo (after [CROP] showed the result).
+    private func editCrop() {
+        guard cropApplied else { return }
+        cropApplied = false
+        model.showWholeFrame = true
+    }
+
     /// Width ÷ height of the locked ratio, in pixels; nil = free.
     private var aspectValue: CGFloat? {
         switch model.recipe.cropAspect {
         case nil, "FREE": return nil
-        case "ORIG": return model.imageAspect
+        case "ORIG": return model.shownAspect
         case let s?:
             let p = s.split(separator: ":").compactMap { Double($0) }
             return p.count == 2 && p[1] > 0 ? CGFloat(p[0] / p[1]) : nil
@@ -392,7 +444,7 @@ struct ProcessView: View {
         guard let ratio = aspectValue else { return }
         // Largest centred rect of that ratio inside the current crop.
         let c = model.recipe.crop ?? .full
-        let ia = model.imageAspect
+        let ia = model.shownAspect
         var w = c.w, h = c.w * Double(ia / ratio)
         if h > c.h { h = c.h; w = c.h * Double(ratio / ia) }
         model.recipe.crop = CropRect(x: c.x + (c.w - w) / 2, y: c.y + (c.h - h) / 2, w: w, h: h)
@@ -401,25 +453,54 @@ struct ProcessView: View {
 
 // MARK: - Controls
 
+/// Label and value above a hairline track. Drag anywhere on the track (it moves relative to where you
+/// start, so a touch doesn't jump the value); double-tap the row to go back to the default.
 struct SliderRow: View {
     let title: String
     @Binding var value: Double
     var range: ClosedRange<Double> = -1...1
     var neutral: Double = 0
     var format = "%+.0f"
+    @State private var dragStart: Double?
+
+    private var changed: Bool { abs(value - neutral) > 0.0001 }
+    private func t(_ v: Double) -> CGFloat {
+        CGFloat(((v - range.lowerBound) / (range.upperBound - range.lowerBound)).clamped(to: 0...1))
+    }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 2) {
             HStack {
-                CapsLabel(text: title, color: value == neutral ? Theme.secondary : Theme.text)
+                CapsLabel(text: title, color: changed ? Theme.text : Theme.secondary)
                 Spacer()
-                Text(display).font(Mono.font(12, bold: true)).foregroundStyle(value == neutral ? Theme.muted : Theme.accent)
+                Text(display).font(Mono.font(12, bold: true)).foregroundStyle(changed ? Theme.accent : Theme.muted)
             }
-            Slider(value: $value, in: range)
-                .tint(Theme.accent)
+            GeometryReader { geo in
+                let w = max(geo.size.width, 1)
+                let x = t(value) * w
+                let n = t(neutral) * w
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Theme.line).frame(height: 1)
+                    Rectangle().fill(Theme.border).frame(width: 1, height: 7).offset(x: n)
+                    Rectangle().fill(changed ? Theme.accent : Theme.muted)
+                        .frame(width: abs(x - n), height: 2).offset(x: min(x, n))
+                    Rectangle().fill(changed ? Theme.accent : Theme.muted)
+                        .frame(width: 10, height: 14).offset(x: x - 5)
+                }
+                .frame(width: w, height: geo.size.height)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .onChanged { g in
+                        if dragStart == nil { dragStart = Double(t(value)) }
+                        let nt = ((dragStart ?? 0) + Double(g.translation.width / w)).clamped(to: 0...1)
+                        value = range.lowerBound + nt * (range.upperBound - range.lowerBound)
+                    }
+                    .onEnded { _ in dragStart = nil })
+            }
+            .frame(height: 26)
         }
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { value = neutral }
+        .simultaneousGesture(TapGesture(count: 2).onEnded { value = neutral })
     }
 
     private var display: String {

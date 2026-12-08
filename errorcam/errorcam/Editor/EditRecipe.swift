@@ -14,6 +14,8 @@ struct EditRecipe: Codable, Equatable {
     var tint: Double = 0              // -1 green … +1 magenta
     var vibrance: Double = 0
     var saturation: Double = 0
+    /// The picture as a negative (applied after the colour sliders, before the curve).
+    var invert: Bool = false
     /// "COL", "B&W" or "NONE"; nil = as shot.
     var look: String? = nil
     var lookStrength: Double = 1      // 0…1
@@ -30,6 +32,11 @@ struct EditRecipe: Codable, Equatable {
     // CROP
     var crop: CropRect? = nil
     var cropAspect: String? = nil     // "1:1", "4:5" … nil = free
+    /// Orientation, applied before the crop: mirrored (left ⇄ right) first, then quarter turns
+    /// clockwise, then straightened by a few degrees (cropped in automatically: no empty corners).
+    var rotation: Int = 0             // 0…3 quarter turns clockwise
+    var mirrored: Bool = false
+    var straighten: Double = 0        // degrees, −45…45, positive = clockwise
 
     var hasCurves: Bool {
         curveRGB != CurvePoint.identity || curveR != CurvePoint.identity
@@ -56,7 +63,29 @@ struct EditRecipe: Codable, Equatable {
         melt = v(.melt, d.melt); meltSize = v(.meltSize, d.meltSize)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)) ?? nil
         cropAspect = (try? c.decodeIfPresent(String.self, forKey: .cropAspect)) ?? nil
+        invert = v(.invert, d.invert)
+        rotation = v(.rotation, d.rotation)
+        mirrored = v(.mirrored, d.mirrored)
+        straighten = v(.straighten, d.straighten)
     }
+
+    /// Turn the photo a quarter turn clockwise; the crop frame turns with it.
+    mutating func rotateClockwise() {
+        rotation = (rotation + 1) % 4
+        if let c = crop { crop = CropRect(x: 1 - c.y - c.h, y: c.x, w: c.h, h: c.w) }
+        if let a = cropAspect, a.contains(":") { cropAspect = a.split(separator: ":").reversed().joined(separator: ":") }
+    }
+
+    /// Mirror the photo as it's shown (left ⇄ right); the crop frame mirrors with it.
+    mutating func mirror() {
+        // Mirroring after a turn = mirroring first and turning the other way; a tilt mirrors too.
+        mirrored.toggle()
+        rotation = (4 - rotation) % 4
+        straighten = -straighten
+        if let c = crop { crop = CropRect(x: 1 - c.x - c.w, y: c.y, w: c.w, h: c.h) }
+    }
+
+    var isReoriented: Bool { rotation % 4 != 0 || mirrored || abs(straighten) > 0.01 }
 }
 
 /// Crop in normalised image coordinates (0…1, origin top-left).

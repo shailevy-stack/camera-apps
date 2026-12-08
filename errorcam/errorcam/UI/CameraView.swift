@@ -10,6 +10,8 @@ struct CameraView: View {
     @State private var showLatest = false
     @State private var focusMark: CGPoint?
     @State private var markTick = 0
+    /// The multiple-exposure panel takes the place of the controls.
+    @State private var showMulti = false
 
     var body: some View {
         ZStack {
@@ -63,10 +65,14 @@ struct CameraView: View {
                 }
                 .layoutPriority(1)
 
-                ControlCells(active: $active)
-                Dial(control: active)
+                if showMulti {
+                    MultiPanel(close: { showMulti = false })
+                } else {
+                    ControlCells(active: $active)
+                    Dial(control: active)
+                }
 
-                BottomBar(showLatest: $showLatest, showGallery: $showGallery)
+                BottomBar(showLatest: $showLatest, showGallery: $showGallery, showMulti: $showMulti)
                     .frame(minHeight: 84, maxHeight: .infinity)
             }
 
@@ -442,9 +448,11 @@ private struct BottomBar: View {
     @EnvironmentObject private var gallery: GalleryModel
     @Binding var showLatest: Bool
     @Binding var showGallery: Bool
+    @Binding var showMulti: Bool
 
     var body: some View {
         HStack {
+            HStack(spacing: 0) {
             Button {
                 gallery.reload()
                 if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
@@ -467,30 +475,94 @@ private struct BottomBar: View {
                 .overlay(Rectangle().stroke(Theme.border, lineWidth: 1))
             }
             .accessibilityLabel("Open gallery")
-            .frame(width: 110, alignment: .leading)
+
+            Spacer(minLength: 4)
+
+            // Between the thumbnail and the shutter.
+            Button { showMulti.toggle() } label: {
+                VStack(spacing: 3) {
+                    CapsLabel(text: "MULTI", color: showMulti ? Theme.accent : Theme.secondary, size: 9)
+                    Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
+                        .font(Mono.font(12, bold: true))
+                        .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.muted)
+                }
+                .frame(width: 50, height: 50)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Multiple exposure")
+            }
+            .frame(width: 118, alignment: .leading)
 
             Spacer()
 
             Button { camera.capture() } label: {
                 ZStack {
-                    Rectangle().stroke(Theme.text, lineWidth: 1.5).frame(width: 72, height: 72)
+                    Rectangle().stroke(Theme.text, lineWidth: 1.5).frame(width: 60, height: 60)
                     if camera.exposing {
-                        Rectangle().stroke(Theme.accent, lineWidth: 2).frame(width: 56, height: 56)
+                        Rectangle().stroke(Theme.accent, lineWidth: 2).frame(width: 46, height: 46)
                     } else {
-                        Rectangle().fill(Theme.accent).frame(width: 58, height: 58)
+                        Rectangle().fill(Theme.accent).frame(width: 48, height: 48)
+                    }
+                    if camera.multiCount > 1 && !camera.exposing {        // multiple exposure armed
+                        Text("×\(camera.multiCount)").font(Mono.font(14, bold: true)).foregroundStyle(Theme.bg)
                     }
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Take photo")
+            .accessibilityLabel(camera.multiCount > 1 ? "Take multiple exposure" : "Take photo")
 
             Spacer()
 
             BoxedSegments(options: FilmMode.allCases, selection: $camera.mode) { $0.rawValue }
-                .frame(width: 110, alignment: .trailing)
+                .frame(width: 118, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
+    }
+}
+
+// MARK: - Multiple exposure
+
+/// Takes the place of the controls: how many exposures, how far apart, how they're combined.
+private struct MultiPanel: View {
+    @EnvironmentObject private var camera: ErrorCamera
+    let close: () -> Void
+    private static let intervals: [Double] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 0) {
+                CapsLabel(text: "MULTI", color: Theme.accent).frame(width: 58, alignment: .leading)
+                BoxedSegments(options: Array(1...5), selection: $camera.multiCount) { $0 == 1 ? "OFF" : "×\($0)" }
+                Spacer(minLength: 0)
+                Button(action: close) {
+                    Text("[X]").font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
+                        .frame(width: 40, height: 36).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+            }
+            Group {
+                HStack(spacing: 0) {
+                    CapsLabel(text: "SEC").frame(width: 58, alignment: .leading)
+                    BoxedSegments(options: Self.intervals, selection: $camera.multiInterval) { String(format: "%.2g", $0) }
+                }
+                HStack(spacing: 0) {
+                    CapsLabel(text: "BLEND").frame(width: 58, alignment: .leading)
+                    BoxedSegments(options: MultiBlend.allCases, selection: $camera.multiBlend) { $0.rawValue }
+                }
+            }
+            .opacity(camera.multiCount > 1 ? 1 : 0.35)
+            .disabled(camera.multiCount == 1)
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.accent).frame(height: 2) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
     }
 }
 
