@@ -151,19 +151,22 @@ private struct Header: View {
             Text(camera.sceneK == nil ? "METERING…" : sceneText)
                 .font(Mono.font(10))
                 .foregroundStyle(camera.sceneK == nil ? Theme.accent : Theme.muted)
-            // A multiple exposure is baked into the JPG: no RAW, whatever the switch says.
+            // RAW = a real DNG, which only a single frame has. A multiple exposure or a long-shutter
+            // stack is baked into the JPG, whatever the switch says (the switch itself is kept).
             let multi = camera.multiCount > 1
-            let raw = camera.saveRaw && !multi
+            let stacked = camera.plan?.stacked ?? false
+            let baked = multi || (stacked && !FrameStack.stacksKeepMaster)
+            let raw = camera.saveRaw && !baked
             Button { camera.saveRaw.toggle() } label: {
                 Text(raw ? "[RAW+JPG]" : "[JPG]")
                     .font(Mono.font(11, bold: true))
-                    .foregroundStyle(raw ? Theme.text : (multi ? Theme.accent : Theme.muted))
+                    .foregroundStyle(raw ? Theme.text : (baked && camera.saveRaw ? Theme.accent : Theme.muted))
                     .frame(minHeight: 40)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(multi)
-            .accessibilityLabel(multi ? "Multiple exposure: saving JPG only" : (raw ? "Saving RAW and JPG" : "Saving JPG only"))
+            .disabled(baked)
+            .accessibilityLabel(raw ? "Saving RAW and JPG" : (baked ? "This shot is merged: saving JPG only" : "Saving JPG only"))
             Button { camera.toggleFront() } label: {
                 Text(camera.isFront ? "[FRONT]" : "[BACK]")
                     .font(Mono.font(11, bold: true))
