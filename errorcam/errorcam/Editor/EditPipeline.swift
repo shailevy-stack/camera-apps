@@ -101,14 +101,63 @@ enum EditPipeline {
             image = ErrorDeveloper.look(image, mode: mode, toned: true, strength: r.lookStrength)
         }
         image = color(image, r)
+        if r.invert { image = inverted(image) }
         if r.hasCurves { image = curves(image, r) }
         if r.halation > 0 { image = halation(image, r) }
         if r.melt > 0 { image = melt(image, r) }
-        image = image.cropped(to: e)
-        if crop, let rect = cropRect(r.crop, in: e) {
+        image = oriented(image.cropped(to: e), r)
+        if crop, let rect = cropRect(r.crop, in: image.extent) {
             image = image.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
         }
         return image
+    }
+
+    /// The photo mirrored, turned and straightened as the recipe says (before the crop), origin at zero.
+    static func oriented(_ input: CIImage, _ r: EditRecipe) -> CIImage {
+        guard r.isReoriented else { return input }
+        var img = input
+        if r.mirrored { img = img.oriented(.upMirrored) }
+        switch ((r.rotation % 4) + 4) % 4 {
+        case 1: img = img.oriented(.right)        // a quarter turn clockwise
+        case 2: img = img.oriented(.down)
+        case 3: img = img.oriented(.left)
+        default: break
+        }
+        let e = img.extent
+        img = img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        return straightened(img, degrees: r.straighten)
+    }
+
+    /// Turned by a few degrees (positive = clockwise) and cropped to the largest rectangle of the same
+    /// shape that fits inside, so no empty corners show. Origin at zero.
+    static func straightened(_ input: CIImage, degrees: Double) -> CIImage {
+        guard abs(degrees) > 0.01 else { return input }
+        let e = input.extent
+        let a: Double = abs(degrees) * Double.pi / 180
+        let c: Double = cos(a)
+        let s: Double = sin(a)
+        let W = Double(e.width)
+        let H = Double(e.height)
+        let k: Double = min(W / (W * c + H * s), H / (W * s + H * c))
+        let w = CGFloat((W * k).rounded(.down))
+        let h = CGFloat((H * k).rounded(.down))
+        let cx = e.midX
+        let cy = e.midY
+        // Core Image's y points up: a clockwise turn on screen is a negative angle here.
+        let angle = CGFloat(-degrees * Double.pi / 180)
+        let t = CGAffineTransform(translationX: cx, y: cy).rotated(by: angle).translatedBy(x: -cx, y: -cy)
+        let turned = input.clampedToExtent().transformed(by: t)
+        let rect = CGRect(x: (cx - w / 2).rounded(), y: (cy - h / 2).rounded(), width: w, height: h)
+        return turned.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+    }
+
+    /// A negative: every channel flipped in display (sRGB) values, so midtones stay midtones.
+    private static func inverted(_ input: CIImage) -> CIImage {
+        encoded(input) { enc in
+            let f = CIFilter.colorInvert()
+            f.inputImage = enc.cropped(to: input.extent)
+            return f.outputImage
+        }
     }
 
     /// Full resolution, as a JPEG for Photos.

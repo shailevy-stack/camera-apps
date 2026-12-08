@@ -148,7 +148,20 @@ final class FrameStack {
     var crop: CGFloat = 1
     var mirror = false
     var focal: Int?
+    /// Multiple exposure: separate presses merged with this blend instead of confetti.
+    var blend: MultiBlend?
     let log = Debug.Log()
+
+    /// Multiple exposure. mode 0: a·wa + b·wb; 1: per-channel max; 2: per-channel min.
+    private static let multiMerge = CIColorKernel(source: """
+        kernel vec4 errMultiMerge(__sample a, __sample b, float mode, float wa, float wb) {
+            vec3 c;
+            if (mode < 0.5) { c = a.rgb * wa + b.rgb * wb; }
+            else if (mode < 1.5) { c = max(a.rgb, b.rgb); }
+            else { c = min(a.rgb, b.rgb); }
+            return vec4(c, a.a);
+        }
+        """)
 
     /// LIVE ND: running average of linear frames (LUT applied once at the end).
     private static let mean = CIColorKernel(source: """
@@ -252,13 +265,25 @@ final class FrameStack {
             return true
         }
         guard let a = acc, CVPixelBufferGetWidth(a) == w, CVPixelBufferGetHeight(a) == h,
-              let kernel = Self.scatter else { return false }      // turned mid-stack: skip that frame
+              let kernel = Self.scatter, let merge = Self.multiMerge else { return false }      // turned mid-stack: skip that frame
         if spare == nil { spare = Self.makeBuffer(w, h) }
         guard let out = spare else { return false }
         added += 1
         let accImage = CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear])
-        guard let mixed = kernel.apply(extent: accImage.extent,
-                                       arguments: [accImage, image, Float(added), seed]) else { return false }
+        let mixed: CIImage?
+        if let blend {
+            // AVERAGE keeps a running mean (frame k counts 1/k), ADD sums, LIGHT / DARK keep the max / min.
+            let k = Float(added)
+            switch blend {
+            case .average: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(0), (k - 1) / k, 1 / k])
+            case .add: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(0), Float(1), Float(1)])
+            case .lighten: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(1), Float(1), Float(1)])
+            case .darken: mixed = merge.apply(extent: accImage.extent, arguments: [accImage, image, Float(2), Float(1), Float(1)])
+            }
+        } else {
+            mixed = kernel.apply(extent: accImage.extent, arguments: [accImage, image, Float(added), seed])
+        }
+        guard let mixed else { return false }
         render(mixed, into: out)
         spare = a
         acc = out
@@ -332,7 +357,11 @@ final class FrameStack {
     static let jpegQuality: Double = 0.85
 
     var note: String {
-        String(format: "errorcam depth %.1f ev %+.1f push %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
+        if let blend {
+            return String(format: "errorcam multiple exposure %d/%d %@ interval %.2fs depth %.1f ev %+.1f push %+.2f eff ISO %.0f look %@",
+                          added, plan.frames, blend.rawValue, plan.interval, depth, ev, plan.push, plan.effectiveISO, mode.stock)
+        }
+        return String(format: "errorcam depth %.1f ev %+.1f push %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
                depth, ev, plan.push, plan.effectiveISO, added, plan.frames, plan.span,
                plan.video ? "live-nd" : (plan.frames > 1 ? "confetti" : "single"), mode.stock)
     }

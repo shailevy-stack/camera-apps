@@ -53,6 +53,9 @@ struct EditRecipe: Codable, Equatable {
     /// the photo is mirrored (left ⇄ right) first, then turned clockwise in quarter turns.
     var rotation: Int = 0                      // 0...3 quarter turns clockwise
     var mirrored: Bool = false
+    /// Straighten, after the quarter turns: degrees, positive = clockwise, −45…45. The picture is
+    /// cropped in automatically to the largest rectangle of the same shape (no empty corners).
+    var straighten: Double = 0
     /// The look (preset or LUT) a photo was shot with — for display only.
     var lookName: String? = nil
     // As shot — set by the camera at the shutter press, not by a slider: the exposure the develop was
@@ -133,6 +136,7 @@ struct EditRecipe: Codable, Equatable {
         r.cropAspect = nil
         r.rotation = 0
         r.mirrored = false
+        r.straighten = 0
         r.baseExposure = 0
         r.baseHighlights = 0
         r.noiseReduction = nil
@@ -158,17 +162,18 @@ extension EditRecipe {
 
     /// Mirror the photo as it's shown (left ⇄ right); the crop frame mirrors with it.
     mutating func mirror() {
-        // Mirroring after a turn = mirroring first and turning the other way.
+        // Mirroring after a turn = mirroring first and turning the other way; a tilt mirrors too.
         mirrored.toggle()
         rotation = (4 - rotation) % 4
+        straighten = -straighten
         if let c = crop { crop = CropRect(x: 1 - c.x - c.w, y: c.y, w: c.w, h: c.h) }
     }
 
     /// The photo's orientation is changed (turned or mirrored).
-    var isReoriented: Bool { rotation % 4 != 0 || mirrored }
+    var isReoriented: Bool { rotation % 4 != 0 || mirrored || abs(straighten) > 0.01 }
 }
 
-/// Crop in normalised image coordinates (0…1, origin top-left), on the photo as turned/mirrored.
+/// Crop in normalised image coordinates (0…1, origin top-left), on the photo as turned/mirrored/straightened.
 struct CropRect: Codable, Equatable {
     var x: Double, y: Double, w: Double, h: Double
     static let full = CropRect(x: 0, y: 0, w: 1, h: 1)
@@ -222,6 +227,7 @@ extension EditRecipe {
         baseExposure = v(.baseExposure, d.baseExposure)
         baseHighlights = v(.baseHighlights, d.baseHighlights)
         mirrored = v(.mirrored, d.mirrored)
+        straighten = v(.straighten, d.straighten)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)) ?? nil
         cropAspect = (try? c.decodeIfPresent(String.self, forKey: .cropAspect)) ?? nil
         noiseReduction = (try? c.decodeIfPresent(Double.self, forKey: .noiseReduction)) ?? nil

@@ -33,6 +33,19 @@ final class ErrorCamera: NSObject, ObservableObject {
     @Published var mode: FilmMode = FilmMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .colour {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: "mode"); updateLook() }
     }
+    /// Multiple exposure: number of presses merged into one photo (1 = off), seconds between them, blend.
+    @Published var multiCount: Int = max(1, min(5, UserDefaults.standard.integer(forKey: "multiCount"))) {
+        didSet { UserDefaults.standard.set(multiCount, forKey: "multiCount") }
+    }
+    @Published var multiInterval: Double = {
+        let v = UserDefaults.standard.double(forKey: "multiInterval")
+        return v > 0 ? v : 0.5
+    }() {
+        didSet { UserDefaults.standard.set(multiInterval, forKey: "multiInterval") }
+    }
+    @Published var multiBlend: MultiBlend = MultiBlend(rawValue: UserDefaults.standard.string(forKey: "multiBlend") ?? "") ?? .average {
+        didSet { UserDefaults.standard.set(multiBlend.rawValue, forKey: "multiBlend") }
+    }
 
     // MARK: - Readouts (main)
 
@@ -572,9 +585,17 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     func capture() {
         guard !exposing else { errorMessage = CamError.busy.localizedDescription; return }
-        guard let plan, let sceneK else { errorMessage = "ERR still metering"; return }
+        guard var plan, let sceneK else { errorMessage = "ERR still metering"; return }
+        let multi = multiCount > 1
+        if multi {
+            // Each exposure of a multiple is one frame; a long shutter (a stack itself) can't be one.
+            guard !plan.stacked else { errorMessage = "ERR MULTI needs a single-frame shutter (\(ErrorCamera.shutterText(limits.maxDuration)) or faster)"; return }
+            plan.frames = multiCount
+            plan.interval = max(multiInterval, plan.duration)
+        }
         let k = sceneK * pow(2, ev)
         let stack = FrameStack(plan: plan, k: k, mode: mode, depth: depth, ev: ev)
+        if multi { stack.blend = multiBlend }
         stack.mirror = isFront
         stack.keepMaster = saveRaw
         if let id = currentLensID, !isFront, let lens = lenses.first(where: { $0.id == id }) {
@@ -599,6 +620,8 @@ final class ErrorCamera: NSObject, ObservableObject {
                 c.videoRotationAngle = angle
             }
             guard (try? d.lockForConfiguration()) != nil else { endCapture(); fail(CamError.noCamera); return }
+            // One roll: the colour stays the same across the exposures of a multiple.
+            if multi, d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
             if plan.video {
                 // LIVE ND: lock the frame rate to the slot, set the exposure, and collect frames from the
                 // first one that carries it.
@@ -690,6 +713,9 @@ final class ErrorCamera: NSObject, ObservableObject {
             d.activeVideoMaxFrameDuration = .invalid      // undo any slowdown a long exposure caused
             d.activeVideoMinFrameDuration = .invalid      // and LIVE ND's locked frame rate
             if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+            if d.whiteBalanceMode == .locked, d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                d.whiteBalanceMode = .continuousAutoWhiteBalance      // after a multiple exposure
+            }
             applyBias(d)
             d.unlockForConfiguration()
         }

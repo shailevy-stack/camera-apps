@@ -75,3 +75,17 @@ struct Lens: Identifiable, Equatable {
     let zoom: CGFloat
     let focal: Int          // 35 mm equivalent
 }
+
+/// How the frames of a multiple exposure are combined, in linear light before the look
+/// (like light landing on one piece of film). Same four as ShaiCam.
+enum MultiBlend: String, CaseIterable, Identifiable {
+    /// Each frame counts 1/N and they add up: brightness stays as metered.
+    case average = "AVG"
+    /// Every frame at full exposure, added: brighter, highlights pile up.
+    case add = "ADD"
+    /// Per channel, the brightest frame wins.
+    case lighten = "LIGHT"
+    /// Per channel, the darkest frame wins: silhouettes cut into each other.
+    case darken = "DARK"
+    var id: String { rawValue }
+}
