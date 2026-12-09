@@ -1,6 +1,7 @@
 import Photos
 import UIKit
 import ImageIO
+import UniformTypeIdentifiers
 
 /// Writes shots into Photos (in an "errorcam" album).
 /// The developed JPEG (plus, if kept, the DNG as one asset — the same pairing Photos uses for RAW+JPEG).
@@ -84,6 +85,7 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         authorized = status == .authorized || status == .limited
         reload()
+        cleanUpKept()
     }
 
     func reload() {
@@ -119,11 +121,96 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         }, completionHandler: nil)
     }
 
-    /// Photos shows its own confirmation dialog.
-    func delete(_ asset: PHAsset) {
+    func delete(_ asset: PHAsset) { delete([asset]) }
+
+    /// Photos shows its own confirmation dialog. What errorcam kept for those photos goes too.
+    func delete(_ assets: [PHAsset], done: ((Bool) -> Void)? = nil) {
+        let ids = assets.map { $0.localIdentifier }
         PHPhotoLibrary.shared().performChanges({
-            PHAssetChangeRequest.deleteAssets([asset] as NSArray)
-        }, completionHandler: nil)
+            PHAssetChangeRequest.deleteAssets(assets as NSArray)
+        }, completionHandler: { ok, _ in
+            if ok { ids.forEach { MasterStore.remove(assetID: $0) } }
+            Task { @MainActor in
+                self.refreshKeptSize()
+                done?(ok)
+            }
+        })
+    }
+
+    // MARK: Kept RAW (masters)
+
+    /// Bytes errorcam keeps for PROCESS (masters).
+    @Published private(set) var keptBytes: Int64 = 0
+
+    func refreshKeptSize() {
+        DispatchQueue.global(qos: .utility).async {
+            let bytes = MasterStore.mastersSize()
+            Task { @MainActor in self.keptBytes = bytes }
+        }
+    }
+
+    /// Masters of photos deleted elsewhere (e.g. in Photos) go.
+    func cleanUpKept() {
+        DispatchQueue.global(qos: .utility).async {
+            MasterStore.removeOrphans()
+            let bytes = MasterStore.mastersSize()
+            Task { @MainActor in self.keptBytes = bytes }
+        }
+    }
+
+    func clearKept() {
+        DispatchQueue.global(qos: .utility).async {
+            MasterStore.clearAll()
+            Task { @MainActor in
+                self.keptBytes = 0
+                self.revision += 1
+            }
+        }
+    }
+
+    // MARK: Share
+
+    /// The photos as they look now (edits included), as files for the share sheet, in order.
+    func shareFiles(_ assets: [PHAsset], done: @escaping ([URL]) -> Void) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("share", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyyMMdd_HHmmss"
+        var used = Set<String>()
+        let names: [String] = assets.map { a in
+            let base = "errorcam_" + stamp.string(from: a.creationDate ?? Date())
+            var name = base
+            var n = 2
+            while used.contains(name) { name = "\(base)_\(n)"; n += 1 }
+            used.insert(name)
+            return name
+        }
+        let o = PHImageRequestOptions()
+        o.isNetworkAccessAllowed = true
+        o.version = .current
+        o.deliveryMode = .highQualityFormat
+        let group = DispatchGroup()
+        let lock = NSLock()
+        let urls = Box([Int: URL]())
+        for (i, asset) in assets.enumerated() {
+            group.enter()
+            let name = names[i]
+            PHImageManager.default().requestImageDataAndOrientation(for: asset, options: o) { data, uti, _, _ in
+                defer { group.leave() }
+                guard let data else { return }
+                let ext = uti.flatMap { UTType($0)?.preferredFilenameExtension } ?? "jpg"
+                let url = dir.appendingPathComponent(name).appendingPathExtension(ext)
+                guard (try? data.write(to: url)) != nil else { return }
+                lock.lock()
+                urls.value[i] = url
+                lock.unlock()
+            }
+        }
+        group.notify(queue: .main) {
+            let found = urls.value
+            done(found.keys.sorted().compactMap { found[$0] })
+        }
     }
 
     func hasRaw(_ asset: PHAsset) -> Bool {

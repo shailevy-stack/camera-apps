@@ -1,4 +1,5 @@
 import Foundation
+import Photos
 
 /// What a master needs to be developed again the way the shot was.
 struct MasterInfo: Codable {
@@ -38,10 +39,56 @@ enum MasterStore {
 
     static func hasMaster(_ assetID: String) -> Bool { load(assetID: assetID) != nil }
 
-    static func remove(assetID: String) {
-        let base = masters.appendingPathComponent(key(assetID))
-        for ext in ["dng", "exr", "json"] { try? FileManager.default.removeItem(at: base.appendingPathExtension(ext)) }
-        try? FileManager.default.removeItem(at: edits.appendingPathComponent(key(assetID) + ".json"))
+    static func remove(assetID: String) { remove(key: key(assetID)) }
+
+    private static func remove(key k: String) {
+        let fm = FileManager.default
+        let base = masters.appendingPathComponent(k)
+        for ext in ["dng", "exr", "json"] { try? fm.removeItem(at: base.appendingPathExtension(ext)) }
+        try? fm.removeItem(at: edits.appendingPathComponent(k + ".json"))
+        try? fm.removeItem(at: edits.appendingPathComponent(k + ".applied.json"))
+    }
+
+    // MARK: Storage
+
+    /// Bytes the masters take.
+    static func mastersSize() -> Int64 {
+        let files = (try? FileManager.default.contentsOfDirectory(at: masters, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        var total: Int64 = 0
+        for f in files {
+            total += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        return total
+    }
+
+    /// Every master and the editor's recipes. The photos keep their edits in Photos;
+    /// PROCESS starts again from the JPG.
+    static func clearAll() {
+        try? FileManager.default.removeItem(at: masters)
+        try? FileManager.default.removeItem(at: edits)
+    }
+
+    /// Masters and recipes of photos that are gone from Photos. Only with full library access:
+    /// with limited access, photos outside the selection would look deleted.
+    static func removeOrphans() {
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
+        let fm = FileManager.default
+        var keys = Set<String>()
+        for dir in [masters, edits] {
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                // "<key>.dng", "<key>.json", "<key>.applied.json" — identifiers have no dots.
+                if let k = name.split(separator: ".").first { keys.insert(String(k)) }
+            }
+        }
+        guard !keys.isEmpty else { return }
+        // Keys are Photos identifiers with "/" written as "_".
+        let ids = keys.map { $0.replacingOccurrences(of: "_", with: "/") }
+        let found = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        // Safety: an empty answer from an empty-looking library isn't trusted.
+        if found.count == 0 && PHAsset.fetchAssets(with: nil).count == 0 { return }
+        var alive = Set<String>()
+        found.enumerateObjects { a, _, _ in alive.insert(key(a.localIdentifier)) }
+        for k in keys where !alive.contains(k) { remove(key: k) }
     }
 
     // MARK: Edits

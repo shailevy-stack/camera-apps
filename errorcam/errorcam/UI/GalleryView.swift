@@ -3,21 +3,165 @@ import Photos
 import ImageIO
 
 private struct PagerStart: Identifiable { let id: Int }
+private struct ShareItems: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+}
 
 struct GalleryView: View {
     @EnvironmentObject private var gallery: GalleryModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.goToCamera) private var goToCamera
+    @ObservedObject private var clipboard = EditClipboard.shared
     @State private var pager: PagerStart?
     /// Thumbnail next to the shutter opens straight into the latest photo.
     var openLatest = false
     @State private var didOpenLatest = false
 
+    // Selecting: tap photos, then share, copy / paste an edit, or delete.
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var busy: String?
+    @State private var message: String?
+    @State private var share: ShareItems?
+    @State private var confirmClear = false
+
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+
+    private var selectedAssets: [PHAsset] { gallery.assets.filter { selected.contains($0.localIdentifier) } }
+    private var allSelected: Bool { !gallery.assets.isEmpty && selected.count == gallery.assets.count }
+    private var keptText: String {
+        ByteCountFormatter.string(fromByteCount: gallery.keptBytes, countStyle: .file).uppercased()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
+            header
+
             HStack {
+                CapsLabel(text: gallery.favoritesOnly ? "FAVORITES" : "LATEST")
+                Spacer()
+                Text("\(gallery.assets.count) FILES")
+                    .font(Mono.font(11)).foregroundStyle(Theme.secondary)
+                if !selecting {
+                    Button("[SELECT]") { selecting = true }
+                        .font(Mono.font(11, bold: true))
+                        .foregroundStyle(gallery.assets.isEmpty ? Theme.secondary : Theme.text)
+                        .disabled(gallery.assets.isEmpty)
+                        .padding(.leading, 12)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            if gallery.keptBytes > 0 && !selecting {
+                HStack {
+                    CapsLabel(text: "RAW KEPT FOR PROCESS · \(keptText)", size: 9)
+                    Spacer()
+                    Button("[CLEAR]") { confirmClear = true }
+                        .font(Mono.font(10, bold: true)).foregroundStyle(Theme.muted)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 2) {
+                    ForEach(Array(gallery.assets.enumerated()), id: \.element.localIdentifier) { index, asset in
+                        let id = asset.localIdentifier
+                        AssetThumbnail(asset: asset)
+                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                            .overlay {
+                                if selecting { SelectionMark(on: selected.contains(id)) }
+                            }
+                            .onTapGesture {
+                                if selecting { toggle(id) } else { pager = PagerStart(id: index) }
+                            }
+                            .onLongPressGesture {
+                                if !selecting {
+                                    selecting = true
+                                    selected = [id]
+                                }
+                            }
+                    }
+                }
+                if gallery.assets.isEmpty {
+                    Text(gallery.favoritesOnly ? "NO FAVORITES" : "NO FILES. TAKE ONE.")
+                        .font(Mono.font(13))
+                        .foregroundStyle(Theme.secondary)
+                        .padding(.top, 80)
+                }
+            }
+
+            if selecting { actionBar }
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .overlay(alignment: .top) {
+            if let m = message {
+                Text(m)
+                    .font(Mono.font(12, bold: true))
+                    .foregroundStyle(Theme.bg)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(m.hasPrefix("ERR") ? Theme.accent : Theme.text)
+                    .padding(.top, 60)
+                    .task(id: m) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        message = nil
+                    }
+            }
+        }
+        .onAppear {
+            gallery.reload()
+            gallery.refreshKeptSize()
+            if openLatest, !didOpenLatest, !gallery.assets.isEmpty {
+                didOpenLatest = true
+                pager = PagerStart(id: 0)
+            }
+        }
+        .onChange(of: gallery.assets.map { $0.localIdentifier }) { _, ids in
+            selected.formIntersection(ids)
+        }
+        .fullScreenCover(item: $pager) { start in
+            AssetPager(index: start.id).environmentObject(gallery)
+                .environment(\.goToCamera, goToCamera)
+        }
+        .sheet(item: $share) { items in
+            ShareSheet(items: items.urls)
+                .ignoresSafeArea()
+        }
+        .confirmationDialog("Clear the RAW errorcam keeps for PROCESS?", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("Clear \(keptText)", role: .destructive) { gallery.clearKept() }
+        } message: {
+            Text("Your photos and their edits stay in Photos. PROCESS will start again from the JPG, with fresh sliders.")
+        }
+    }
+
+    // MARK: Header
+
+    @ViewBuilder private var header: some View {
+        HStack {
+            if selecting {
+                Button("[CANCEL]") { endSelecting() }
+                    .font(Mono.font(14))
+                    .foregroundStyle(Theme.muted)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(.leading, 10)
+                    .disabled(busy != nil)
+                Spacer()
+                Text("\(selected.count) SELECTED")
+                    .font(Mono.font(13, bold: true))
+                    .foregroundStyle(Theme.text)
+                Spacer()
+                Button(allSelected ? "[NONE]" : "[ALL]") {
+                    selected = allSelected ? [] : Set(gallery.assets.map { $0.localIdentifier })
+                }
+                .font(Mono.font(14))
+                .foregroundStyle(Theme.text)
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.trailing, 10)
+                .disabled(busy != nil)
+            } else {
                 Button("[DONE]") { dismiss() }
                     .font(Mono.font(14))
                     .foregroundStyle(Theme.muted)
@@ -37,47 +181,126 @@ struct GalleryView: View {
                 .padding(.trailing, 8)
                 .accessibilityLabel("Show favorites only")
             }
-            .frame(height: 56)
+        }
+        .frame(height: 56)
+    }
 
-            HStack {
-                CapsLabel(text: gallery.favoritesOnly ? "FAVORITES" : "LATEST")
-                Spacer()
-                Text("\(gallery.assets.count) FILES")
-                    .font(Mono.font(11)).foregroundStyle(Theme.secondary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+    // MARK: Actions
 
-            ScrollView {
-                LazyVGrid(columns: columns, spacing: 2) {
-                    ForEach(Array(gallery.assets.enumerated()), id: \.element.localIdentifier) { index, asset in
-                        AssetThumbnail(asset: asset)
-                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                            .onTapGesture { pager = PagerStart(id: index) }
-                    }
-                }
-                if gallery.assets.isEmpty {
-                    Text(gallery.favoritesOnly ? "NO FAVORITES" : "NO FILES. TAKE ONE.")
-                        .font(Mono.font(13))
-                        .foregroundStyle(Theme.secondary)
-                        .padding(.top, 80)
-                }
+    private var actionBar: some View {
+        HStack(spacing: 0) {
+            if let busy {
+                Text(busy)
+                    .font(Mono.font(12, bold: true))
+                    .foregroundStyle(Theme.accent)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            } else {
+                barButton("SHARE", enabled: !selected.isEmpty) { shareSelected() }
+                barButton("COPY EDIT", enabled: selected.count == 1) { copyEdit() }
+                barButton("PASTE EDIT", enabled: !selected.isEmpty && clipboard.recipe != nil) { pasteEdit() }
+                barButton("DELETE", enabled: !selected.isEmpty, color: Theme.accent) { deleteSelected() }
             }
         }
-        .background(Theme.bg.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .onAppear {
-            gallery.reload()
-            if openLatest, !didOpenLatest, !gallery.assets.isEmpty {
-                didOpenLatest = true
-                pager = PagerStart(id: 0)
-            }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 8)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+
+    private func barButton(_ title: String, enabled: Bool, color: Color = Theme.text,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("[\(title)]")
+                .font(Mono.font(11, bold: true))
+                .foregroundStyle(enabled ? color : Theme.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
         }
-        .fullScreenCover(item: $pager) { start in
-            AssetPager(index: start.id).environmentObject(gallery)
-                .environment(\.goToCamera, goToCamera)
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private func toggle(_ id: String) {
+        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    }
+
+    private func endSelecting() {
+        selecting = false
+        selected = []
+    }
+
+    private func shareSelected() {
+        busy = "PREPARING…"
+        gallery.shareFiles(selectedAssets) { urls in
+            busy = nil
+            if urls.isEmpty { message = "ERR could not prepare the files" } else { share = ShareItems(urls: urls) }
         }
     }
+
+    private func copyEdit() {
+        guard let id = selected.first else { return }
+        guard let r = MasterStore.recipe(for: id), r != EditRecipe() else {
+            message = "NO EDIT ON THIS PHOTO"
+            return
+        }
+        clipboard.copy(r)
+        selected = []
+        message = "EDIT COPIED · SELECT PHOTOS TO PASTE"
+    }
+
+    private func pasteEdit() {
+        guard let copied = clipboard.recipe else { return }
+        let assets = selectedAssets
+        let n = assets.count
+        busy = "PASTING 0/\(n)"
+        EditWriter.paste(copied, onto: assets, progress: { i in
+            busy = "PASTING \(i)/\(n)"
+        }, done: { pasted, err in
+            busy = nil
+            if let err {
+                message = pasted > 0 ? "PASTED ON \(pasted) · \(err)" : err
+            } else {
+                message = "PASTED ON \(pasted)"
+                endSelecting()
+            }
+        })
+    }
+
+    private func deleteSelected() {
+        gallery.delete(selectedAssets) { ok in
+            if ok { endSelecting() }
+        }
+    }
+}
+
+/// Selection mark over a thumbnail.
+private struct SelectionMark: View {
+    let on: Bool
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Rectangle().strokeBorder(on ? Theme.accent : Color.clear, lineWidth: 2)
+            Text(on ? "[X]" : "[ ]")
+                .font(Mono.font(11, bold: true))
+                .foregroundStyle(on ? Theme.accent : Theme.text)
+                .shadow(color: .black.opacity(0.7), radius: 2)
+                .padding(6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
+}
+
+/// The iOS share menu.
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 struct AssetThumbnail: View {

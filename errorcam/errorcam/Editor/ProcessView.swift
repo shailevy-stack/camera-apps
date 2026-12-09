@@ -107,43 +107,25 @@ final class ProcessModel: ObservableObject {
         guard r != committed, let full, !exporting else { done(); return }
         exporting = true
         let asset = self.asset
-        let neutral = r == EditRecipe()
         queue.async { [weak self] in
-            let finish: (String?) -> Void = { err in
-                DispatchQueue.main.async {
-                    self?.exporting = false
-                    if let err { self?.message = err } else {
-                        self?.committed = r
-                        MasterStore.saveApplied(r, for: asset.localIdentifier)
-                        done()
-                    }
+            let err = EditWriter.write(r, base: full, to: asset)
+            DispatchQueue.main.async {
+                self?.exporting = false
+                if let err { self?.message = err } else {
+                    self?.committed = r
+                    MasterStore.saveApplied(r, for: asset.localIdentifier)
+                    done()
                 }
-            }
-            if neutral {
-                PHPhotoLibrary.shared().performChanges({
-                    PHAssetChangeRequest(for: asset).revertAssetContentToOriginal()
-                }, completionHandler: { ok, e in finish(ok ? nil : "ERR revert: \(e?.localizedDescription ?? "?")") })
-                return
-            }
-            guard let jpeg = EditPipeline.export(full, r), let adjustment = try? JSONEncoder().encode(r) else {
-                finish("ERR render failed"); return
-            }
-            let o = PHContentEditingInputRequestOptions()
-            o.isNetworkAccessAllowed = true
-            o.canHandleAdjustmentData = { $0.formatIdentifier == Self.adjustmentFormat }
-            asset.requestContentEditingInput(with: o) { input, _ in
-                guard let input else { finish("ERR Photos refused the edit"); return }
-                let out = PHContentEditingOutput(contentEditingInput: input)
-                out.adjustmentData = PHAdjustmentData(formatIdentifier: Self.adjustmentFormat, formatVersion: "1", data: adjustment)
-                do { try jpeg.write(to: out.renderedContentURL) } catch { finish("ERR write: \(error.localizedDescription)"); return }
-                PHPhotoLibrary.shared().performChanges({
-                    PHAssetChangeRequest(for: asset).contentEditingOutput = out
-                }, completionHandler: { ok, e in finish(ok ? nil : "ERR save: \(e?.localizedDescription ?? "?")") })
             }
         }
     }
 
-    static let adjustmentFormat = "ws.shai.errorcam.process"
+    /// The copied edit over this photo's own framing.
+    func paste() {
+        guard let copied = EditClipboard.shared.recipe else { return }
+        recipe = EditClipboard.merge(copied, onto: recipe)
+        message = "EDIT PASTED"
+    }
 
     /// A separate full-resolution JPEG copy in the errorcam album (the photo itself keeps its edit too).
     func exportCopy() {
@@ -169,6 +151,7 @@ final class ProcessModel: ObservableObject {
 struct ProcessView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model: ProcessModel
+    @ObservedObject private var clipboard = EditClipboard.shared
     @State private var tab: EditTab = .light
     @State private var showOriginal = false
     @State private var curveChannel = 0
@@ -254,12 +237,16 @@ struct ProcessView: View {
                     VStack { HStack { CapsLabel(text: "ORIGINAL", color: Theme.text); Spacer() }; Spacer() }.padding(10)
                 } else if tab != .crop {
                     VStack {
-                        HStack {
+                        HStack(spacing: 6) {
                             Spacer()
-                            Button("[REVERT]") { model.reset() }
-                                .font(Mono.font(10, bold: true)).foregroundStyle(Theme.text)
-                                .padding(.horizontal, 6).padding(.vertical, 3)
-                                .background(Color.black.opacity(0.55))
+                            overlayButton("[COPY]") {
+                                clipboard.copy(model.recipe)
+                                model.message = "EDIT COPIED"
+                            }
+                            if clipboard.recipe != nil {
+                                overlayButton("[PASTE]") { model.paste() }
+                            }
+                            overlayButton("[REVERT]") { model.reset() }
                         }
                         Spacer()
                     }
@@ -273,6 +260,13 @@ struct ProcessView: View {
                 .onEnded { _ in showOriginal = false },
                      including: tab == .crop && !cropApplied ? .subviews : .all)
         }
+    }
+
+    private func overlayButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(Mono.font(10, bold: true)).foregroundStyle(Theme.text)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(Color.black.opacity(0.55))
     }
 
     // MARK: Tabs
