@@ -372,12 +372,17 @@ struct AssetPager: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.left").font(.system(size: 17, weight: .light))
-                        .frame(width: 44, height: 44)
+                // Camera on the left (no back arrow), as in ShaiCam; the grid button on the right leads to the library.
+                if goToCamera != nil {
+                    CameraButton()
+                } else {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 17, weight: .light))
+                            .frame(width: 44, height: 44)
+                    }
+                    .foregroundStyle(Theme.text)
+                    .accessibilityLabel("Back to gallery")
                 }
-                .foregroundStyle(Theme.text)
-                .accessibilityLabel("Back to gallery")
                 Spacer()
                 VStack(spacing: 3) {
                     Text(current?.creationDate.map { Self.dateText($0) } ?? "")
@@ -386,17 +391,12 @@ struct AssetPager: View {
                     CapsLabel(text: formatLabel)
                 }
                 Spacer()
-                HStack(spacing: 0) {
-                    CameraButton()
-                    if let onShowAll {
-                        Button(action: onShowAll) {
-                            Image(systemName: "square.grid.3x3").font(.system(size: 17, weight: .light))
-                                .frame(width: 44, height: 44)
-                        }
-                        .foregroundStyle(Theme.text)
-                        .accessibilityLabel("Show all photos")
-                    }
+                Button { if let onShowAll { onShowAll() } else { dismiss() } } label: {
+                    Image(systemName: "square.grid.3x3").font(.system(size: 17, weight: .light))
+                        .frame(width: 44, height: 44)
                 }
+                .foregroundStyle(Theme.text)
+                .accessibilityLabel("Show all photos")
             }
             .padding(.horizontal, 8)
             .frame(height: 56)
