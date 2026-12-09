@@ -9,6 +9,7 @@ struct ProcessView: View {
     @Environment(\.dismiss) private var dismiss
 
     @StateObject private var engine = ProcessEngine()
+    @ObservedObject private var clipboard = EditClipboard.shared
     @StateObject private var tiles = LUTStripModel()
     @State private var recipe = EditRecipe()
     @State private var loaded = false
@@ -154,10 +155,25 @@ struct ProcessView: View {
                 ProgressView().tint(Theme.text)
             }
             VStack {
-                if showOriginal {
-                    CapsLabel(text: "AS SHOT", color: Theme.text)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Color.black.opacity(0.55), in: Capsule())
+                HStack(spacing: 6) {
+                    if showOriginal {
+                        CapsLabel(text: "AS SHOT", color: Theme.text)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                    }
+                    Spacer()
+                    if loaded && panel != .crop && !showOriginal {
+                        pill("COPY") {
+                            clipboard.copy(recipe)
+                            toast = "Edit copied"
+                        }
+                        if let copied = clipboard.recipe {
+                            pill("PASTE") {
+                                recipe = EditClipboard.merge(copied, onto: recipe)
+                                toast = "Edit pasted"
+                            }
+                        }
+                    }
                 }
                 Spacer()
                 if let toast {
@@ -180,6 +196,15 @@ struct ProcessView: View {
             showOriginal = on
             engine.setShowOriginal(on)
         })
+    }
+
+    private func pill(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            CapsLabel(text: title, color: Theme.text, size: 9)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Color.black.opacity(0.55), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Panels

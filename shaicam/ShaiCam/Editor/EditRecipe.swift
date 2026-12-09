@@ -441,6 +441,13 @@ final class EditStore: ObservableObject {
         revision += 1
     }
 
+    /// A deleted photo's edit and gallery preview.
+    func remove(_ assetID: String) {
+        try? FileManager.default.removeItem(at: url(for: assetID))
+        try? FileManager.default.removeItem(at: previewURL(for: assetID))
+        revision += 1
+    }
+
     // MARK: Presets
 
     /// A name no other preset has ("Warm", "Warm 2", …).

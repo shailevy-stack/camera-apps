@@ -3,6 +3,10 @@ import Photos
 import ImageIO
 
 private struct PagerStart: Identifiable { let id: Int }
+private struct ShareItems: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+}
 
 struct GalleryView: View {
     @EnvironmentObject private var gallery: GalleryModel
@@ -10,16 +14,131 @@ struct GalleryView: View {
     @EnvironmentObject private var edits: EditStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.goToCamera) private var goToCamera
+    @ObservedObject private var clipboard = EditClipboard.shared
     @State private var pager: PagerStart?
     /// Thumbnail next to the shutter opens straight into the latest photo.
     var openLatest = false
     @State private var didOpenLatest = false
 
+    // Selecting: tap photos, then share, copy / paste an edit, or delete.
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var busy: String?
+    @State private var toast: String?
+    @State private var share: ShareItems?
+
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+
+    private var selectedAssets: [PHAsset] { gallery.assets.filter { selected.contains($0.localIdentifier) } }
+    private var allSelected: Bool { !gallery.assets.isEmpty && selected.count == gallery.assets.count }
 
     var body: some View {
         VStack(spacing: 0) {
+            header
+
             HStack {
+                CapsLabel(text: gallery.favoritesOnly ? "FAVORITES" : "LATEST")
+                Spacer()
+                Text("\(gallery.assets.count) photos")
+                    .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                if !selecting {
+                    Button("Select") { selecting = true }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(gallery.assets.isEmpty ? Theme.secondary : Theme.text)
+                        .disabled(gallery.assets.isEmpty)
+                        .padding(.leading, 12)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 2) {
+                    ForEach(Array(gallery.assets.enumerated()), id: \.element.localIdentifier) { index, asset in
+                        let id = asset.localIdentifier
+                        AssetThumbnail(asset: asset)
+                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                            .overlay {
+                                if selecting { SelectionMark(on: selected.contains(id)) }
+                            }
+                            .onTapGesture {
+                                if selecting { toggle(id) } else { pager = PagerStart(id: index) }
+                            }
+                            .onLongPressGesture {
+                                if !selecting {
+                                    selecting = true
+                                    selected = [id]
+                                }
+                            }
+                    }
+                }
+                if gallery.assets.isEmpty {
+                    Text(gallery.favoritesOnly ? "No favorites yet." : "No photos yet.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.secondary)
+                        .padding(.top, 80)
+                }
+            }
+
+            if selecting { actionBar }
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast).font(.system(size: 12)).foregroundStyle(Theme.text)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Theme.raised, in: Capsule())
+                    .padding(.bottom, selecting ? 90 : 30)
+                    .task(id: toast) {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        self.toast = nil
+                    }
+            }
+        }
+        .onAppear {
+            gallery.reload()
+            if openLatest, !didOpenLatest, !gallery.assets.isEmpty {
+                didOpenLatest = true
+                pager = PagerStart(id: 0)
+            }
+        }
+        .onChange(of: gallery.assets.map { $0.localIdentifier }) { _, ids in
+            selected.formIntersection(ids)
+        }
+        .fullScreenCover(item: $pager) { start in
+            AssetPager(index: start.id).environmentObject(gallery).environmentObject(luts).environmentObject(edits)
+                .environment(\.goToCamera, goToCamera)
+        }
+        .sheet(item: $share) { items in
+            ShareSheet(items: items.urls)
+                .ignoresSafeArea()
+        }
+    }
+
+    // MARK: Header
+
+    @ViewBuilder private var header: some View {
+        HStack {
+            if selecting {
+                Button("Cancel") { endSelecting() }
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color(hex: 0xBDBDBD))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(.leading, 10)
+                    .disabled(busy != nil)
+                Spacer()
+                CapsLabel(text: "\(selected.count) SELECTED", color: Theme.text, size: 11)
+                Spacer()
+                Button(allSelected ? "None" : "All") {
+                    selected = allSelected ? [] : Set(gallery.assets.map { $0.localIdentifier })
+                }
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.text)
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.trailing, 10)
+                .disabled(busy != nil)
+            } else {
                 if goToCamera != nil {
                     CameraButton().padding(.leading, 8)
                 } else {
@@ -43,47 +162,149 @@ struct GalleryView: View {
                 .padding(.trailing, 8)
                 .accessibilityLabel("Show favorites only")
             }
-            .frame(height: 56)
+        }
+        .frame(height: 56)
+    }
 
-            HStack {
-                CapsLabel(text: gallery.favoritesOnly ? "FAVORITES" : "LATEST")
-                Spacer()
-                Text("\(gallery.assets.count) photos")
-                    .font(.system(size: 11)).foregroundStyle(Theme.secondary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+    // MARK: Actions
 
-            ScrollView {
-                LazyVGrid(columns: columns, spacing: 2) {
-                    ForEach(Array(gallery.assets.enumerated()), id: \.element.localIdentifier) { index, asset in
-                        AssetThumbnail(asset: asset)
-                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                            .onTapGesture { pager = PagerStart(id: index) }
-                    }
+    private var actionBar: some View {
+        HStack(spacing: 0) {
+            if let busy {
+                HStack(spacing: 10) {
+                    ProgressView().tint(Theme.text)
+                    CapsLabel(text: busy, color: Theme.text, size: 10)
                 }
-                if gallery.assets.isEmpty {
-                    Text(gallery.favoritesOnly ? "No favorites yet." : "No photos yet.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.secondary)
-                        .padding(.top, 80)
-                }
+                .frame(maxWidth: .infinity, minHeight: 52)
+            } else {
+                barButton("SHARE", "square.and.arrow.up", enabled: !selected.isEmpty) { shareSelected() }
+                barButton("COPY EDIT", "doc.on.doc", enabled: selected.count == 1) { copyEdit() }
+                barButton("PASTE EDIT", "doc.on.clipboard",
+                          enabled: !selected.isEmpty && clipboard.recipe != nil) { pasteEdit() }
+                barButton("DELETE", "trash", enabled: !selected.isEmpty) { deleteSelected() }
             }
         }
-        .background(Theme.bg.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .onAppear {
-            gallery.reload()
-            if openLatest, !didOpenLatest, !gallery.assets.isEmpty {
-                didOpenLatest = true
-                pager = PagerStart(id: 0)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 8)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+
+    private func barButton(_ title: String, _ icon: String, enabled: Bool,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 19, weight: .light))
+                CapsLabel(text: title, color: enabled ? Theme.text : Theme.secondary, size: 7)
+                    .lineLimit(1)
             }
+            .foregroundStyle(enabled ? Theme.text : Theme.secondary)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .contentShape(Rectangle())
         }
-        .fullScreenCover(item: $pager) { start in
-            AssetPager(index: start.id).environmentObject(gallery).environmentObject(luts).environmentObject(edits)
-                .environment(\.goToCamera, goToCamera)
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private func toggle(_ id: String) {
+        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    }
+
+    private func endSelecting() {
+        selecting = false
+        selected = []
+    }
+
+    /// The LUT grade a recipe's profile needs.
+    private func grade(_ r: EditRecipe?) -> Grade? {
+        guard let r, let id = r.profileID, let entry = luts.entries.first(where: { $0.id == id }),
+              let g = luts.grade(for: entry) else { return nil }
+        return Grade(lutID: g.lutID, lut: g.lut, space: g.space, intensity: Float(r.profileStrength))
+    }
+
+    private func shareSelected() {
+        let jobs = selectedAssets.map { a -> BatchEdits.Job in
+            let r = edits.recipe(for: a.localIdentifier)
+            return BatchEdits.Job(asset: a, recipe: r, grade: grade(r))
+        }
+        busy = "PREPARING"
+        BatchEdits.shareFiles(jobs) { urls in
+            busy = nil
+            if urls.isEmpty { toast = "Couldn't prepare the photos" } else { share = ShareItems(urls: urls) }
         }
     }
+
+    private func copyEdit() {
+        guard let id = selected.first else { return }
+        guard let r = edits.recipe(for: id), !r.isNeutral else {
+            toast = "This photo has no edit"
+            return
+        }
+        clipboard.copy(r)
+        selected = []
+        toast = "Edit copied · select photos to paste"
+    }
+
+    private func pasteEdit() {
+        guard let copied = clipboard.recipe else { return }
+        let g = grade(copied)
+        var jobs: [BatchEdits.Job] = []
+        for a in selectedAssets {
+            let id = a.localIdentifier
+            let r = EditClipboard.merge(copied, onto: edits.recipe(for: id) ?? EditRecipe())
+            edits.save(r, for: id)
+            jobs.append(BatchEdits.Job(asset: a, recipe: r, grade: g))
+        }
+        let n = jobs.count
+        busy = "PASTING 0/\(n)"
+        let store = edits
+        BatchEdits.renderPreviews(jobs, progress: { i in
+            busy = "PASTING \(i)/\(n)"
+        }, preview: { id, data in
+            store.savePreview(data, for: id)
+        }, done: {
+            busy = nil
+            toast = "Pasted on \(n)"
+            endSelecting()
+        })
+    }
+
+    private func deleteSelected() {
+        let ids = selectedAssets.map { $0.localIdentifier }
+        gallery.delete(selectedAssets) { ok in
+            guard ok else { return }
+            ids.forEach { edits.remove($0) }
+            endSelecting()
+        }
+    }
+}
+
+/// Selection mark over a thumbnail.
+private struct SelectionMark: View {
+    let on: Bool
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Rectangle().strokeBorder(on ? Theme.accent : Color.clear, lineWidth: 2)
+            Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 18, weight: .light))
+                .foregroundStyle(on ? Theme.accent : Theme.text)
+                .shadow(color: .black.opacity(0.6), radius: 2)
+                .padding(6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
+}
+
+/// The iOS share menu.
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 struct AssetThumbnail: View {
@@ -209,7 +430,12 @@ struct AssetPager: View {
             .padding(.top, 18)
 
             HStack {
-                Button { if let a = current { gallery.delete(a) } } label: {
+                Button {
+                    if let a = current {
+                        let id = a.localIdentifier
+                        gallery.delete([a]) { ok in if ok { edits.remove(id) } }
+                    }
+                } label: {
                     Image(systemName: "trash").font(.system(size: 19, weight: .light))
                         .frame(width: 44, height: 44)
                 }

@@ -136,11 +136,13 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         }, completionHandler: nil)
     }
 
-    /// Photos shows its own confirmation dialog.
-    func delete(_ asset: PHAsset) {
+    /// Photos shows its own confirmation dialog (once for all of them). `done` runs on the main thread.
+    func delete(_ assets: [PHAsset], done: ((Bool) -> Void)? = nil) {
         PHPhotoLibrary.shared().performChanges({
-            PHAssetChangeRequest.deleteAssets([asset] as NSArray)
-        }, completionHandler: nil)
+            PHAssetChangeRequest.deleteAssets(assets as NSArray)
+        }, completionHandler: { ok, _ in
+            Task { @MainActor in done?(ok) }
+        })
     }
 
     func hasRaw(_ asset: PHAsset) -> Bool {
