@@ -39,9 +39,9 @@ enum EditWriter {
                 let id = asset.localIdentifier
                 let r = EditClipboard.merge(copied, onto: MasterStore.recipe(for: id) ?? EditRecipe())
                 autoreleasepool {
-                    guard let base = loadBase(asset) else { lastError = "ERR could not load a photo"; return }
+                    guard let base = Self.loadBase(asset) else { lastError = "ERR could not load a photo"; return }
                     do {
-                        let change = try prepare(r, base: base, asset: asset)
+                        let change = try Self.prepare(r, base: base, asset: asset)
                         ready.append((id: id, recipe: r, change: change))
                     } catch let f as Failure {
                         lastError = f.text
@@ -52,7 +52,7 @@ enum EditWriter {
             }
             var pasted = 0
             if !ready.isEmpty {
-                if let e = apply(ready.map({ $0.change })) {
+                if let e = Self.apply(ready.map({ $0.change })) {
                     lastError = e
                 } else {
                     for item in ready {
@@ -94,7 +94,7 @@ enum EditWriter {
         }
         let o = PHContentEditingInputRequestOptions()
         o.isNetworkAccessAllowed = true
-        o.canHandleAdjustmentData = { $0.formatIdentifier == adjustmentFormat }
+        o.canHandleAdjustmentData = { $0.formatIdentifier == EditWriter.adjustmentFormat }
         let box = Box<PHContentEditingInput?>(nil)
         let s = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {

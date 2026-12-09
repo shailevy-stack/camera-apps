@@ -38,11 +38,11 @@ enum BatchEdits {
                     used.insert(name)
 
                     var file: (data: Data, ext: String)?
-                    if let r = job.recipe, !r.isNeutral, let src = sourceData(job.asset),
+                    if let r = job.recipe, !r.isNeutral, let src = Self.sourceData(job.asset),
                        let data = EditPipeline.export(source: src.data, isRaw: src.isRaw, recipe: r,
                                                       grade: job.grade, format: .jpeg) {
                         file = (data, "jpg")
-                    } else if let cur = currentData(job.asset) {
+                    } else if let cur = Self.currentData(job.asset) {
                         let ext = cur.uti.flatMap { UTType($0)?.preferredFilenameExtension } ?? "jpg"
                         file = (cur.data, ext)
                     }
@@ -67,8 +67,8 @@ enum BatchEdits {
                 DispatchQueue.main.async { progress(i + 1) }
                 guard let r = job.recipe, !r.isNeutral || r.hasBase else { continue }
                 autoreleasepool {
-                    guard let src = sourceData(job.asset),
-                          let data = previewJPEG(source: src.data, isRaw: src.isRaw, recipe: r, grade: job.grade)
+                    guard let src = Self.sourceData(job.asset),
+                          let data = Self.previewJPEG(source: src.data, isRaw: src.isRaw, recipe: r, grade: job.grade)
                     else { return }
                     let id = job.asset.localIdentifier
                     DispatchQueue.main.async { preview(id, data) }
