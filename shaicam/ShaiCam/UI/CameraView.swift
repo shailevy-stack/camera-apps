@@ -706,7 +706,8 @@ private struct MultiPanel: View {
     private static let intervals: [Double] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0]
 
     var body: some View {
-        VStack(spacing: 12) {
+        // Fits the lower screen (~156 pt): header + three rows of 30 pt chips.
+        VStack(spacing: 8) {
             HStack {
                 CapsLabel(text: "MULTI")
                 if camera.multiCount > 1 {
@@ -715,14 +716,14 @@ private struct MultiPanel: View {
                 }
                 Spacer()
                 Button(action: close) {
-                    Image(systemName: "xmark").font(.system(size: 14, weight: .light))
-                        .frame(width: 44, height: 36)
+                    Image(systemName: "xmark").font(.system(size: 13, weight: .light))
+                        .frame(width: 44, height: 28)
                 }
                 .foregroundStyle(Theme.text)
                 .accessibilityLabel("Close")
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(1...5, id: \.self) { n in
                     chip(n == 1 ? "OFF" : "×\(n)", selected: camera.multiCount == n) { camera.multiCount = n }
                 }
@@ -751,7 +752,7 @@ private struct MultiPanel: View {
         }
         .padding(.leading, 18)
         .padding(.trailing, 8)
-        .padding(.top, 8)
+        .padding(.top, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Theme.bg)
     }
@@ -759,9 +760,10 @@ private struct MultiPanel: View {
     private func chip(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(text)
-                .font(.system(size: 13, weight: selected ? .semibold : .regular).monospacedDigit())
+                .font(.system(size: 12, weight: selected ? .semibold : .regular).monospacedDigit())
                 .foregroundStyle(selected ? Theme.bg : Theme.text)
-                .frame(maxWidth: .infinity, minHeight: 40)
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30)
                 .background(selected ? Theme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(selected ? Color.clear : Theme.border))
         }
