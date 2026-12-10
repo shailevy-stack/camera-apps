@@ -409,6 +409,7 @@ struct AssetPager: View {
     /// When opened from the camera: a grid button leads to the whole library.
     var onShowAll: (() -> Void)? = nil
     @State private var hasRaw = false
+    @State private var formatLabel = ""
     @State private var exif = PhotoInfo()
     @State private var sharing = false
     @State private var askingShare = false
@@ -437,7 +438,7 @@ struct AssetPager: View {
                     Text(current?.creationDate.map { Self.dateText($0) } ?? "")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Theme.text)
-                    CapsLabel(text: hasRaw ? "RAW · HEIC" : "HEIC")
+                    CapsLabel(text: formatLabel)
                 }
                 Spacer()
                 Button { if let onShowAll { onShowAll() } else { dismiss() } } label: {
@@ -573,6 +574,7 @@ struct AssetPager: View {
     private func refresh() {
         guard let asset = current else { return }
         hasRaw = gallery.hasRaw(asset)
+        formatLabel = gallery.formatLabel(asset)
         exif = PhotoInfo()
         gallery.loadInfo(for: asset) { exif = $0 }
     }

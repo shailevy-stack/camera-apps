@@ -151,6 +151,29 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         }
     }
 
+    /// What the photo holds, as saved: "RAW", "RAW · HEIC", "HEIC", "JPG"…
+    /// RAW only = the DNG is the photo itself; RAW + HEIC = a HEIC photo with the DNG alongside.
+    func formatLabel(_ asset: PHAsset) -> String {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let isRaw: (PHAssetResource) -> Bool = { $0.uniformTypeIdentifier == "com.adobe.raw-image" }
+        let raw = resources.contains { isRaw($0) || $0.type == .alternatePhoto }
+        let picture = resources.first { ($0.type == .photo || $0.type == .fullSizePhoto) && !isRaw($0) }
+        let pictureName: String? = picture.map {
+            switch $0.uniformTypeIdentifier {
+            case "public.heic", "public.heif": return "HEIC"
+            case "public.jpeg": return "JPG"
+            case "public.png": return "PNG"
+            default: return "PHOTO"
+            }
+        }
+        switch (raw, pictureName) {
+        case (true, let p?): return "RAW · " + p
+        case (true, nil): return "RAW"
+        case (false, let p?): return p
+        default: return ""
+        }
+    }
+
     @discardableResult
     func requestImage(for asset: PHAsset, size: CGSize, contentMode: PHImageContentMode = .aspectFill,
                       handler: @escaping (UIImage) -> Void) -> PHImageRequestID {
