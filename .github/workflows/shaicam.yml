@@ -12,7 +12,7 @@ on:
         type: boolean
         default: true
 concurrency:
-  group: shaicam
+  group: shaicam-${{ github.ref_name }}   # per branch: a check on one branch no longer cancels another's build
   cancel-in-progress: true
 jobs:
   build:
