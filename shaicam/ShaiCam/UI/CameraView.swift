@@ -361,6 +361,9 @@ private struct TopBar: View {
                 Section("Preview match · learned from \(camera.matchShots) shots") {
                     Button("Reset preview match", role: .destructive) { camera.resetMatch() }
                 }
+                Section("RAW match for cameras without RAW · \(camera.bridgeShots) shots") {
+                    Button("Reset RAW match", role: .destructive) { camera.resetBridge() }
+                }
             } label: {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 16, weight: .light))

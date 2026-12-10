@@ -49,6 +49,9 @@ struct DevelopOptions {
     /// The look to shoot with (profile + settings), rendered by the same engine as Process.
     /// `grade` is the LUT for its profile.
     var recipe = EditRecipe()
+    /// Cameras without RAW: the learned bridge from Apple's processed photo to the sensor-RAW develop
+    /// (InputProfile), applied before the look. nil = the look goes straight onto Apple's photo.
+    var bridge: CubeLUT? = nil
 }
 
 enum RawDeveloper {
@@ -70,10 +73,18 @@ enum RawDeveloper {
     /// Highlights pulled down by the shutter-press develop (added to the photo's Highlights).
     static let recoveryHighlights: Double = -0.4
 
-    /// Grade Apple's processed photo (HEIC from the camera).
+    /// Grade Apple's processed photo (HEIC from the camera): bridged to the RAW develop when there's a
+    /// bridge, then the whole look (settings + LUT), the same engine as a RAW and as Process.
     static func developProcessed(_ data: Data, metadata: [String: Any], options: DevelopOptions) -> Output? {
         guard var image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
+        let e0 = image.extent
+        image = image.transformed(by: CGAffineTransform(translationX: -e0.minX, y: -e0.minY))
         image = crop(image, by: options.crop)
+        // At the photo's own exposure, the way the bridge was learned.
+        if let bridge = options.bridge {
+            let grade = Grade(lutID: "bridge", lut: bridge, space: .sRGB, intensity: 1)
+            image = LUTApplier(grade: grade).apply(image).cropped(to: image.extent)
+        }
         // Same exposure anchor as the RAW develop: land on the live view's midtone.
         if let target = options.targetMidtone, target > 0.02,
            let sample = MatchSampler.sample(image), let mid = MatchSampler.midtone(sample), mid > 0.005 {
@@ -94,7 +105,23 @@ enum RawDeveloper {
             f.aspectRatio = 1
             if let out = f.outputImage { image = out }
         }
-        return finish(image, metadata: metadata, options: options, thumbnailOnly: false)
+        // The look's white balance, as Process does for a photo without RAW.
+        let r = options.recipe
+        if r.hasWhiteBalance {
+            let white = EditSource.processedWhite
+            let wb = r.effectiveWB(asShotTemp: Double(white.temperature), asShotTint: Double(white.tint))
+            let f = CIFilter.temperatureAndTint()
+            f.inputImage = image
+            f.neutral = CIVector(x: CGFloat(wb.temp), y: CGFloat(wb.tint))
+            f.targetNeutral = CIVector(x: CGFloat(white.temperature), y: CGFloat(white.tint))
+            if let out = f.outputImage { image = out.cropped(to: image.extent) }
+        }
+        let base = image
+        let iso = EditPipeline.NoiseContext.iso(from: metadata)
+        let noise = EditPipeline.NoiseContext(iso: iso, rawNR: false, preDenoised: true)
+        let applier = options.grade.map { LUTApplier(grade: $0) }
+        let graded = EditPipeline.process(image, r, applier: applier, noise: noise)
+        return finish(graded, base: base, metadata: metadata, options: options, thumbnailOnly: false)
     }
 
     /// Develop the RAW (DNG) ourselves.
