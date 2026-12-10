@@ -19,7 +19,6 @@ struct CameraView: View {
     @State private var evDragStart: Float?
     @State private var markTick = 0
     @AppStorage("showGrid") private var showGrid = true
-    @AppStorage(BatchEdits.pictureFormatKey) private var shareFormat = EditPipeline.Format.jpeg.rawValue
 
     var body: some View {
         ZStack {
@@ -304,6 +303,7 @@ extension CameraView {
 private struct TopBar: View {
     @EnvironmentObject private var camera: CameraController
     @Binding var showGrid: Bool
+    @AppStorage(BatchEdits.pictureFormatKey) private var shareFormat = EditPipeline.Format.jpeg.rawValue
     @Binding var showLUTManager: Bool
 
     var body: some View {
