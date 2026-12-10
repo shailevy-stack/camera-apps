@@ -14,7 +14,7 @@ on:
       runner:
         description: Cloud Mac image
         type: string
-        default: macos-26
+        default: xcode-27
 concurrency:
   group: shaicam
   cancel-in-progress: true
@@ -25,5 +25,5 @@ jobs:
       folder: shaicam
       project: ShaiCam
       upload: ${{ github.event_name == 'push' || inputs.upload }}
-      runner: ${{ inputs.runner || 'macos-26' }}
+      runner: ${{ inputs.runner || 'xcode-27' }}
     secrets: inherit

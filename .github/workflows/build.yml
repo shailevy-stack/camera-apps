@@ -9,7 +9,7 @@ on:
       folder:  { required: true, type: string }   # shaicam / errorcam
       project: { required: true, type: string }   # ShaiCam / errorcam (project.yml name)
       upload:  { required: false, type: boolean, default: true }
-      runner:  { required: false, type: string, default: macos-26 }   # cloud Mac image (xcode-27 = iOS 27 SDK)
+      runner:  { required: false, type: string, default: xcode-27 }   # cloud Mac image (xcode-27 = Xcode 27, iOS 27 SDK)
     secrets:
       ASC_KEY_ID:    { required: true }
       ASC_ISSUER_ID: { required: true }
