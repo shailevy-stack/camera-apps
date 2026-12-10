@@ -14,6 +14,8 @@ final class ProcessModel: ObservableObject {
     }
     @Published private(set) var image: UIImage?
     @Published private(set) var original: UIImage?
+    /// The photo as the library shows it, on screen at once while the RAW develops.
+    @Published private(set) var placeholder: UIImage?
     @Published private(set) var label = "…"
     @Published private(set) var failed = false
     @Published private(set) var exporting = false
@@ -51,6 +53,18 @@ final class ProcessModel: ObservableObject {
     var shownAspect: CGFloat { recipe.rotation % 2 == 1 ? 1 / imageAspect : imageAspect }
 
     func load() {
+        let o = PHImageRequestOptions()
+        o.isNetworkAccessAllowed = true
+        o.version = .current
+        o.deliveryMode = .opportunistic
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1600, height: 1600),
+                                              contentMode: .aspectFit, options: o) { [weak self] img, _ in
+            guard let img else { return }
+            DispatchQueue.main.async {
+                guard let self, self.image == nil else { return }
+                self.placeholder = img
+            }
+        }
         EditPipeline.loadBase(asset: asset) { [weak self] base in
             guard let self else { return }
             guard let base else { DispatchQueue.main.async { self.failed = true }; return }
@@ -265,7 +279,7 @@ struct ProcessView: View {
     private var imageArea: some View {
         GeometryReader { geo in
             let bounds = geo.size
-            let shown = showOriginal ? model.original : model.image
+            let shown = showOriginal ? model.original : (model.image ?? model.placeholder)
             let aspect = shown.map { $0.size.width / max($0.size.height, 1) } ?? model.shownAspect
             let fit = ZoomPan.fitted(aspect, in: bounds)
             ZStack {
@@ -288,6 +302,9 @@ struct ProcessView: View {
                     .offset(zoom.offset)
                 } else {
                     Text("DEVELOPING…").font(Mono.font(12, bold: true)).foregroundStyle(Theme.muted)
+                }
+                if model.image == nil, model.placeholder != nil, !model.failed {
+                    VStack { Spacer(); HStack { CapsLabel(text: "DEVELOPING…", color: Theme.text); Spacer() } }.padding(10)
                 }
                 if framing, model.image != nil {
                     CropOverlay(crop: Binding(get: { model.recipe.crop ?? .full },

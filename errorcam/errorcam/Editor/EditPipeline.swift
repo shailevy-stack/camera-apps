@@ -22,7 +22,13 @@ enum EditPipeline {
 
     // MARK: - Loading
 
-    /// The master if there is one (RAW was on), otherwise the JPG from Photos.
+    /// Where the editor starts:
+    /// 1. errorcam's own copy of the shot (the master, kept in the app while RAW is on);
+    /// 2. otherwise the DNG in Photos, developed by errorcam the way the shot was (shots from before a
+    ///    reinstall or a [CLEAR] have no master, but Photos still holds their DNG);
+    /// 3. otherwise the JPG errorcam saved.
+    /// Photos is never asked for "the original picture": for a RAW+JPG photo that can be Apple's own
+    /// rendering of the DNG (Apple's colour, no look, no lens crop, front camera unmirrored).
     static func loadBase(asset: PHAsset, completion: @escaping (EditBase?) -> Void) {
         if let m = MasterStore.load(assetID: asset.localIdentifier) {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -30,18 +36,119 @@ enum EditPipeline {
             }
             return
         }
-        let o = PHImageRequestOptions()
-        o.isNetworkAccessAllowed = true
-        o.version = .original          // never the processed version: edits would stack on edits
-        o.deliveryMode = .highQualityFormat
-        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: o) { data, _, _, _ in
-            guard let data, let img = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
-                completion(nil); return
+        let resources = PHAssetResource.assetResources(for: asset)
+        let jpgRes = resources.first(where: { $0.type == .photo && $0.uniformTypeIdentifier != "com.adobe.raw-image" })
+        let rawRes = GalleryModel.rawResource(asset)
+        guard let jpgRes else {
+            // Not a photo errorcam saved the usual way: the DNG alone if there is one, nothing else.
+            guard let rawRes else { completion(nil); return }
+            resourceData(rawRes) { dng in
+                completion(dng.flatMap { developFromPhotos(dng: $0, jpg: nil) })
             }
-            let e = img.extent
-            let base = img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
-            completion(EditBase(image: base, toned: true, shotMode: nil, label: "JPG", lookBaked: true))
+            return
         }
+        resourceData(jpgRes) { jpg in
+            guard let jpg else { completion(nil); return }
+            guard let rawRes else { completion(jpgBase(jpg)); return }
+            resourceData(rawRes) { dng in
+                completion(dng.flatMap { developFromPhotos(dng: $0, jpg: jpg) } ?? jpgBase(jpg))
+            }
+        }
+    }
+
+    /// One file of a photo, as stored in Photos (downloaded from iCloud if needed). Answers off the main thread.
+    private static func resourceData(_ res: PHAssetResource, completion: @escaping (Data?) -> Void) {
+        let buffer = Box(Data())
+        let o = PHAssetResourceRequestOptions()
+        o.isNetworkAccessAllowed = true
+        PHAssetResourceManager.default().requestData(for: res, options: o, dataReceivedHandler: { chunk in
+            buffer.value.append(chunk)
+        }, completionHandler: { error in
+            let data = error == nil && !buffer.value.isEmpty ? buffer.value : nil
+            DispatchQueue.global(qos: .userInitiated).async { completion(data) }
+        })
+    }
+
+    /// The JPG errorcam saved, as is (look baked in).
+    private static func jpgBase(_ data: Data) -> EditBase? {
+        guard let img = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
+        let e = img.extent
+        let base = img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        return EditBase(image: base, toned: true, shotMode: nil, label: "JPG", lookBaked: true)
+    }
+
+    /// The DNG from Photos, developed the way the shot was. Push and look come from errorcam's note in
+    /// the JPG's EXIF, the lens crop from the JPG's size, the mirror from the lens (front camera);
+    /// brightness is then matched to the JPG, so an unedited photo looks like the one in the library.
+    private static func developFromPhotos(dng: Data, jpg: Data?) -> EditBase? {
+        var props: [String: Any] = [:]
+        if let jpg, let src = CGImageSourceCreateWithData(jpg as CFData, nil),
+           let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] { props = p }
+        var dngProps: [String: Any] = [:]
+        if let src = CGImageSourceCreateWithData(dng as CFData, nil),
+           let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] { dngProps = p }
+        let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        let dngExif = dngProps[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        let note = exif[kCGImagePropertyExifUserComment as String] as? String ?? ""
+        let fromErrorcam = note.hasPrefix("errorcam")
+
+        var push = 0.0
+        if let r = note.range(of: "push ") {
+            let tail = note[r.upperBound...].prefix(while: { $0 != " " })
+            push = Double(tail) ?? 0
+        }
+        var mode: FilmMode? = fromErrorcam ? .colour : nil
+        if let r = note.range(of: "look ") {
+            let stock = String(note[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+            mode = FilmMode.allCases.first(where: { $0.stock == stock }) ?? mode
+        }
+        let lens = (exif[kCGImagePropertyExifLensModel as String] as? String)
+            ?? (dngExif[kCGImagePropertyExifLensModel as String] as? String) ?? ""
+        let mirror = fromErrorcam && lens.lowercased().contains("front")
+
+        guard var img = ErrorDeveloper.develop(dng: dng, push: push) else { return nil }
+        // Lens crop (48 / 100 / 200 mm are centre crops): the DNG's long side over the JPG's.
+        let jpgW = (props[kCGImagePropertyPixelWidth as String] as? NSNumber)?.doubleValue ?? 0
+        let jpgH = (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.doubleValue ?? 0
+        let f = img.extent
+        let jpgLong = max(jpgW, jpgH)
+        if jpgLong > 0 {
+            let c = Double(max(f.width, f.height)) / jpgLong
+            if c > 1.01 && c < 12 {
+                let w = (f.width / CGFloat(c)).rounded(), h = (f.height / CGFloat(c)).rounded()
+                img = img.cropped(to: CGRect(x: (f.midX - w / 2).rounded(), y: (f.midY - h / 2).rounded(), width: w, height: h))
+            }
+        }
+        if mirror {
+            let m = img.extent
+            img = img.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -m.maxX - m.minX, y: 0))
+        }
+        let e = img.extent
+        img = img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        var base = EditBase(image: img, toned: false, shotMode: mode, label: "RAW", lookBaked: false)
+
+        // The push in the note is the plan's; the shot used the frame's own EXIF (a hair different).
+        if let jpg, let target = CIImage(data: jpg, options: [.applyOrientationProperty: true]) {
+            let t = ErrorDeveloper.meanLuma(target)
+            var trim = 0.0
+            for _ in 0..<3 {
+                var r = EditRecipe()
+                r.exposure = trim
+                let m = ErrorDeveloper.meanLuma(process(preview(base, longSide: 400), r, crop: false))
+                guard t > 0.0005, m > 0.0005 else { break }
+                let step = log2(t / m)
+                if abs(step) < 0.02 { break }
+                trim = min(max(trim + step, -1), 1)
+            }
+            if abs(trim) > 0.01 {
+                let g = CIFilter.exposureAdjust()
+                g.inputImage = img
+                g.ev = Float(trim)
+                img = (g.outputImage ?? img).cropped(to: img.extent)
+                base = EditBase(image: img, toned: false, shotMode: mode, label: "RAW", lookBaked: false)
+            }
+        }
+        return base
     }
 
     private static func loadMaster(url: URL, info: MasterInfo) -> EditBase? {
