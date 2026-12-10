@@ -19,6 +19,12 @@ enum BatchEdits {
 
     // MARK: - Share
 
+    /// Settings › Share pictures as: JPEG (default) or HEIC.
+    static let pictureFormatKey = "shareFormat"
+    static var pictureFormat: EditPipeline.Format {
+        EditPipeline.Format(rawValue: UserDefaults.standard.string(forKey: pictureFormatKey) ?? "") ?? .jpeg
+    }
+
     /// What a share sends.
     enum ShareFormat {
         /// The picture, through the export pipeline.

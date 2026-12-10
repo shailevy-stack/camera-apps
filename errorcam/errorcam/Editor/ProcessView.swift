@@ -151,7 +151,7 @@ final class ProcessModel: ObservableObject {
 
     /// Leaving the editor: the edit goes into the photo itself (a Photos edit — the original stays
     /// underneath and can be reverted). Back to no edits = revert to the original.
-    func commit(_ done: @escaping () -> Void) {
+    func commit(failed: (() -> Void)? = nil, _ done: @escaping () -> Void) {
         let r = recipe
         MasterStore.save(r, for: asset.localIdentifier)
         guard r != committed, let full, !exporting else { done(); return }
@@ -161,7 +161,7 @@ final class ProcessModel: ObservableObject {
             let err = EditWriter.write(r, base: full, to: asset)
             DispatchQueue.main.async {
                 self?.exporting = false
-                if let err { self?.message = err } else {
+                if let err { self?.message = err; failed?() } else {
                     self?.committed = r
                     MasterStore.saveApplied(r, for: asset.localIdentifier)
                     done()
@@ -177,31 +177,17 @@ final class ProcessModel: ObservableObject {
         message = "EDIT PASTED"
     }
 
-    /// A separate full-resolution JPEG copy in the errorcam album (the photo itself keeps its edit too).
-    func exportCopy() {
-        guard let full, !exporting else { return }
-        exporting = true
-        let r = recipe
-        queue.async { [weak self] in
-            let data = EditPipeline.export(full, r)
-            Task {
-                var msg = "EXPORTED AS A NEW PHOTO"
-                if let data {
-                    do { try await PhotoSaver.save(dng: nil, graded: data) } catch { msg = "ERR export: \(error.localizedDescription)" }
-                } else { msg = "ERR export failed" }
-                await MainActor.run {
-                    self?.exporting = false
-                    self?.message = msg
-                }
-            }
-        }
-    }
 }
 
 struct ProcessView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model: ProcessModel
     @ObservedObject private var clipboard = EditClipboard.shared
+    @EnvironmentObject private var gallery: GalleryModel
+    private let asset: PHAsset
+    @State private var askingShare = false
+    @State private var sharing = false
+    @State private var share: ShareItems?
     @State private var tab: EditTab = .light
     @State private var showOriginal = false
     @State private var curveChannel = 0
@@ -215,6 +201,7 @@ struct ProcessView: View {
     @Environment(\.displayScale) private var displayScale
 
     init(asset: PHAsset) {
+        self.asset = asset
         _model = StateObject(wrappedValue: ProcessModel(asset: asset))
     }
 
@@ -229,6 +216,16 @@ struct ProcessView: View {
         .background(Theme.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear { model.load() }
+        .confirmationDialog("SHARE AS", isPresented: $askingShare, titleVisibility: .visible) {
+            Button("JPG") { shareEdit(raw: false) }
+            Button("RAW (DNG)") { shareEdit(raw: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ShareText.rawNote(count: 1, withRaw: 1))
+        }
+        .sheet(item: $share) { items in
+            ShareSheet(items: items.urls).ignoresSafeArea()
+        }
         .onChange(of: tab) { _, t in
             cropApplied = false
             model.showWholeFrame = t == .crop
@@ -263,12 +260,25 @@ struct ProcessView: View {
                 CapsLabel(text: "FROM \(model.label)", color: model.label == "JPG" ? Theme.secondary : Theme.accent, size: 9)
             }
             Spacer()
-            Button(model.exporting ? "[ … ]" : "[EXPORT]") { model.exportCopy() }
-                .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
-                .disabled(model.exporting || model.image == nil)
+            // The same SHARE as in the library and the photo view: the edit goes into the photo first.
+            Button(sharing ? "[ … ]" : "[SHARE]") {
+                if gallery.hasRaw(asset) { askingShare = true } else { shareEdit(raw: false) }
+            }
+            .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
+            .disabled(sharing || model.exporting || model.image == nil)
         }
         .padding(.horizontal, 14)
         .frame(height: 48)
+    }
+
+    private func shareEdit(raw: Bool) {
+        sharing = true
+        model.commit(failed: { sharing = false }) {
+            gallery.shareFiles([asset], raw: raw) { urls in
+                sharing = false
+                if urls.isEmpty { model.message = "ERR could not prepare the file" } else { share = ShareItems(urls: urls) }
+            }
+        }
     }
 
     // MARK: Image

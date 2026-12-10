@@ -1,7 +1,7 @@
 import SwiftUI
 import Photos
 
-/// Non-destructive RAW processing: profile (LUT) + settings, saved in the app, exported as HEIC or JPEG.
+/// Non-destructive RAW processing: profile (LUT) + settings, saved in the app, shared as HEIC or JPEG (or the DNG).
 struct ProcessView: View {
     let asset: PHAsset
     @EnvironmentObject private var luts: LUTStore
@@ -22,6 +22,8 @@ struct ProcessView: View {
     @State private var askUpdateOrNew = false
     @State private var exporting = false
     @State private var toast: String?
+    @State private var askingShare = false
+    @State private var share: ShareItems?
     /// In the Crop tab: showing the cropped result (CROP pressed) instead of the frame over the whole photo.
     @State private var cropApplied = false
     /// Pinch-zoom of the photo (not while the crop frame is up: there a pinch sets the frame).
@@ -71,6 +73,16 @@ struct ProcessView: View {
             engine.snapshotJPEG { data in
                 MainActor.assumeIsolated { if let data, !r.isNeutral || r.hasBase { store.savePreview(data, for: id) } }
             }
+        }
+        .confirmationDialog("Share as", isPresented: $askingShare, titleVisibility: .visible) {
+            Button("Picture (\(BatchEdits.pictureFormat.rawValue))") { shareEdit(.picture(BatchEdits.pictureFormat)) }
+            Button("RAW (DNG)") { shareEdit(.raw) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ShareText.rawNote(count: 1, withRaw: 1))
+        }
+        .sheet(item: $share) { items in
+            ShareSheet(items: items.urls).ignoresSafeArea()
         }
         .confirmationDialog(basedOnPreset.map { "Save “\($0.name)”?" } ?? "Save preset",
                             isPresented: $askUpdateOrNew, titleVisibility: .visible) {
@@ -122,23 +134,22 @@ struct ProcessView: View {
                 }
             }
             Spacer()
-            Menu {
-                ForEach(EditPipeline.Format.allCases) { f in
-                    Button("Export \(f.rawValue)") { export(f) }
-                }
+            // Share, exactly like the library's and the photo view's: this edit, rendered full size.
+            Button {
+                if engine.isRaw { askingShare = true } else { shareEdit(.picture(BatchEdits.pictureFormat)) }
             } label: {
                 Group {
                     if exporting {
                         ProgressView().tint(Theme.text)
                     } else {
-                        Text("EXPORT").font(.system(size: 11, weight: .semibold)).tracking(1.5)
+                        Image(systemName: "square.and.arrow.up").font(.system(size: 18, weight: .light))
                     }
                 }
                 .foregroundStyle(Theme.accent)
-                .frame(height: 44)
-                .padding(.horizontal, 8)
+                .frame(width: 44, height: 44)
             }
             .disabled(exporting || !loaded)
+            .accessibilityLabel("Share")
         }
         .padding(.horizontal, 8)
         .frame(height: 52)
@@ -750,25 +761,14 @@ struct ProcessView: View {
         engine.render(recipe, grade: grade(recipe))
     }
 
-    private func export(_ format: EditPipeline.Format) {
-        guard let source = engine.sourceData else { return }
+    /// The same Share as in the library and the photo view, with this edit as it stands now.
+    private func shareEdit(_ format: BatchEdits.ShareFormat) {
         exporting = true
-        let r = recipe, g = grade(recipe), isRaw = engine.isRaw
-        Task.detached(priority: .userInitiated) {
-            let data = EditPipeline.export(source: source, isRaw: isRaw, recipe: r, grade: g, format: format)
-            var message = "Couldn't export"
-            if let data {
-                do {
-                    try await PhotoSaver.saveExport(data)
-                    message = "Exported \(format.rawValue) to Photos"
-                } catch {
-                    message = error.localizedDescription
-                }
-            }
-            await MainActor.run {
-                exporting = false
-                toast = message
-            }
+        edits.save(recipe, for: asset.localIdentifier)
+        let job = BatchEdits.Job(asset: asset, recipe: recipe, grade: grade(recipe))
+        BatchEdits.shareFiles([job], as: format) { urls in
+            exporting = false
+            if urls.isEmpty { toast = "Couldn't prepare the photo" } else { share = ShareItems(urls: urls) }
         }
     }
 }

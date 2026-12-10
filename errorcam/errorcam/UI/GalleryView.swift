@@ -3,7 +3,7 @@ import Photos
 import ImageIO
 
 private struct PagerStart: Identifiable { let id: Int }
-private struct ShareItems: Identifiable {
+struct ShareItems: Identifiable {
     let id = UUID()
     let urls: [URL]
 }

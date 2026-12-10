@@ -3,7 +3,7 @@ import Photos
 import ImageIO
 
 private struct PagerStart: Identifiable { let id: Int }
-private struct ShareItems: Identifiable {
+struct ShareItems: Identifiable {
     let id = UUID()
     let urls: [URL]
 }
@@ -118,8 +118,7 @@ struct GalleryView: View {
                 .ignoresSafeArea()
         }
         .confirmationDialog("Share as", isPresented: $askingShare, titleVisibility: .visible) {
-            Button("JPEG") { prepareShare(shareAsk, as: .picture(.jpeg)) }
-            Button("HEIC") { prepareShare(shareAsk, as: .picture(.heic)) }
+            Button("Picture (\(BatchEdits.pictureFormat.rawValue))") { prepareShare(shareAsk, as: .picture(BatchEdits.pictureFormat)) }
             Button("RAW (DNG)") { prepareShare(shareAsk, as: .raw) }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -238,7 +237,7 @@ struct GalleryView: View {
             shareAsk = assets
             askingShare = true
         } else {
-            prepareShare(assets, as: .picture(.jpeg))
+            prepareShare(assets, as: .picture(BatchEdits.pictureFormat))
         }
     }
 
@@ -321,7 +320,9 @@ enum ShareText {
     /// Under the format question.
     static func rawNote(count: Int, withRaw: Int) -> String {
         let dng = "A DNG is the original as shot: edits don't travel with it."
-        if count > 1 && withRaw < count { return "\(withRaw) of \(count) have a RAW; with RAW (DNG) the rest go as JPEG. " + dng }
+        if count > 1 && withRaw < count {
+            return "\(withRaw) of \(count) have a RAW; with RAW (DNG) the rest go as \(BatchEdits.pictureFormat.rawValue). " + dng
+        }
         return dng
     }
 
@@ -484,7 +485,7 @@ struct AssetPager: View {
                 .accessibilityLabel("Delete")
                 Spacer()
                 Button {
-                    if hasRaw { askingShare = true } else { shareCurrent(.picture(.jpeg)) }
+                    if hasRaw { askingShare = true } else { shareCurrent(.picture(BatchEdits.pictureFormat)) }
                 } label: {
                     Group {
                         if sharing { ProgressView().tint(Theme.text) }
@@ -536,8 +537,7 @@ struct AssetPager: View {
                 .environment(\.goToCamera, goToCamera)
         }
         .confirmationDialog("Share as", isPresented: $askingShare, titleVisibility: .visible) {
-            Button("JPEG") { shareCurrent(.picture(.jpeg)) }
-            Button("HEIC") { shareCurrent(.picture(.heic)) }
+            Button("Picture (\(BatchEdits.pictureFormat.rawValue))") { shareCurrent(.picture(BatchEdits.pictureFormat)) }
             Button("RAW (DNG)") { shareCurrent(.raw) }
             Button("Cancel", role: .cancel) {}
         } message: {

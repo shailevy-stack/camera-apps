@@ -19,6 +19,7 @@ struct CameraView: View {
     @State private var evDragStart: Float?
     @State private var markTick = 0
     @AppStorage("showGrid") private var showGrid = true
+    @AppStorage(BatchEdits.pictureFormatKey) private var shareFormat = EditPipeline.Format.jpeg.rawValue
 
     var body: some View {
         ZStack {
@@ -358,6 +359,12 @@ private struct TopBar: View {
                     Label("Look Manager…", systemImage: "square.stack.3d.up")
                 }
                 Toggle("Grid", isOn: $showGrid)
+                // Every Share (library, photo, PROCESS) sends pictures in this format.
+                Picker("Share pictures as", selection: $shareFormat) {
+                    Text("JPEG — opens everywhere").tag(EditPipeline.Format.jpeg.rawValue)
+                    Text("HEIC — half the size, Apple").tag(EditPipeline.Format.heic.rawValue)
+                }
+                .pickerStyle(.menu)
                 Section("Preview match · learned from \(camera.matchShots) shots") {
                     Button("Reset preview match", role: .destructive) { camera.resetMatch() }
                 }
