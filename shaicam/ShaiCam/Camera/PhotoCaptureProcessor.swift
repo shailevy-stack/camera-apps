@@ -12,6 +12,9 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     private let calibrate: ((CIImage) -> Void)?
     /// Called with the new photo's identifier when a RAW was saved (to attach the look to it).
     private let rawSaved: ((String, RawDeveloper.Output?) -> Void)?
+    /// Calibration shots: Apple's processed photo of the same frame, and the RAW develop (before the
+    /// look), for the RAW match of cameras without RAW (InputProfile).
+    private let learnBridge: ((Data, CIImage) -> Void)?
     private let completion: (Result<UIImage?, Error>) -> Void
 
     private var dng: Data?
@@ -25,9 +28,11 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
          developed: @escaping (UIImage?) -> Void,
          calibrate: ((CIImage) -> Void)? = nil,
          rawSaved: ((String, RawDeveloper.Output?) -> Void)? = nil,
+         learnBridge: ((Data, CIImage) -> Void)? = nil,
          completion: @escaping (Result<UIImage?, Error>) -> Void) {
         self.calibrate = calibrate
         self.rawSaved = rawSaved
+        self.learnBridge = learnBridge
         self.saveMode = saveMode
         self.options = options
         self.developQueue = developQueue
@@ -58,12 +63,13 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         let saveMode = saveMode, options = options
         let dng = dng, rawMetadata = rawMetadata, processed = processed, processedMetadata = processedMetadata
         let developed = developed, completion = completion, calibrate = calibrate, rawSaved = rawSaved
+        let learnBridge = learnBridge
         // Serial queue: one develop at a time keeps memory in check.
         developQueue.async {
             let result: RawDeveloper.Output?
             if saveMode == .rawOnly, let dng {
                 result = RawDeveloper.develop(dng: dng, metadata: rawMetadata, options: options, thumbnailOnly: true)
-            } else if options.look == .apple, let processed {
+            } else if options.look == .apple || dng == nil, let processed {   // Apple look, or no RAW
                 result = RawDeveloper.developProcessed(processed, metadata: processedMetadata, options: options)
             } else if let dng {
                 result = RawDeveloper.develop(dng: dng, metadata: rawMetadata, options: options, thumbnailOnly: false)
@@ -72,6 +78,9 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
             }
             developed(result?.thumbnail)          // thumbnail shows before Photos is done
             if let base = result?.base { calibrate?(base) }
+            if options.look != .apple, dng != nil, let processed, let base = result?.base {
+                learnBridge?(processed, base)
+            }
             if saveMode != .rawOnly && result?.heic == nil {
                 completion(.failure(CamError.developFailed))
                 return
