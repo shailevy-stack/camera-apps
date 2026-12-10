@@ -326,7 +326,7 @@ enum ShareText {
     }
 
     /// The LUT grade a recipe's profile needs.
-    static func grade(_ r: EditRecipe?, _ luts: LUTStore) -> Grade? {
+    @MainActor static func grade(_ r: EditRecipe?, _ luts: LUTStore) -> Grade? {
         guard let r, let id = r.profileID, let entry = luts.entries.first(where: { $0.id == id }),
               let g = luts.grade(for: entry) else { return nil }
         return Grade(lutID: g.lutID, lut: g.lut, space: g.space, intensity: Float(r.profileStrength))
