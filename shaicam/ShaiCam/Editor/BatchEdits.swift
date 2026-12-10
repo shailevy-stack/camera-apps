@@ -1,4 +1,5 @@
 import CoreImage
+import ImageIO
 import Photos
 import UIKit
 import UniformTypeIdentifiers
@@ -18,8 +19,19 @@ enum BatchEdits {
 
     // MARK: - Share
 
-    /// Each photo as a file, in order: edited photos rendered at full size (JPEG), others as in Photos.
-    static func shareFiles(_ jobs: [Job], done: @escaping ([URL]) -> Void) {
+    /// What a share sends.
+    enum ShareFormat {
+        /// The picture, through the export pipeline.
+        case picture(EditPipeline.Format)
+        /// The DNG as shot (photos without one send a JPEG).
+        case raw
+    }
+
+    /// Each photo as a file, in order, as Export would make it: an edited photo rendered at full size
+    /// from its RAW (or photo) with its edit; an unedited RAW-only shot developed as PROCESS shows it;
+    /// an unedited photo with its captured HEIC/JPEG, that picture (re-encoded only if the format differs).
+    /// `.raw`: photos that have a DNG send the DNG itself.
+    static func shareFiles(_ jobs: [Job], as format: ShareFormat = .picture(.jpeg), done: @escaping ([URL]) -> Void) {
         queue.async {
             let fm = FileManager.default
             let dir = fm.temporaryDirectory.appendingPathComponent("share", isDirectory: true)
@@ -29,6 +41,9 @@ enum BatchEdits {
             stamp.dateFormat = "yyyyMMdd_HHmmss"
             var used = Set<String>()
             var urls: [URL] = []
+            let picture: EditPipeline.Format
+            if case .picture(let f) = format { picture = f } else { picture = .jpeg }
+            let ext = picture == .heic ? "heic" : "jpg"
             for job in jobs {
                 autoreleasepool {
                     let base = "ShaiCam_" + stamp.string(from: job.asset.creationDate ?? Date())
@@ -38,13 +53,27 @@ enum BatchEdits {
                     used.insert(name)
 
                     var file: (data: Data, ext: String)?
-                    if let r = job.recipe, !r.isNeutral, let src = Self.sourceData(job.asset),
-                       let data = EditPipeline.export(source: src.data, isRaw: src.isRaw, recipe: r,
-                                                      grade: job.grade, format: .jpeg) {
-                        file = (data, "jpg")
+                    let edited = job.recipe.map { !$0.isNeutral } ?? false
+                    if case .raw = format, let dng = Self.rawData(job.asset) {
+                        file = (dng, "dng")
+                    } else if edited, let r = job.recipe, let src = Self.sourceData(job.asset),
+                              let data = EditPipeline.export(source: src.data, isRaw: src.isRaw, recipe: r,
+                                                             grade: job.grade, format: picture) {
+                        file = (data, ext)
                     } else if let cur = Self.currentData(job.asset) {
-                        let ext = cur.uti.flatMap { UTType($0)?.preferredFilenameExtension } ?? "jpg"
-                        file = (cur.data, ext)
+                        let isRaw = cur.uti.flatMap { UTType($0) }.map { $0.conforms(to: .rawImage) } ?? false
+                        if isRaw {
+                            // RAW only: develop it as PROCESS shows it.
+                            if let data = EditPipeline.export(source: cur.data, isRaw: true, recipe: EditRecipe(),
+                                                              grade: nil, format: picture) {
+                                file = (data, ext)
+                            }
+                        } else if let uti = cur.uti, let t = UTType(uti),
+                                  t.conforms(to: picture == .heic ? .heic : .jpeg) {
+                            file = (cur.data, ext)
+                        } else if let data = Self.reencoded(cur.data, as: picture) {
+                            file = (data, ext)
+                        }
                     }
                     guard let file else { return }
                     let url = dir.appendingPathComponent(name).appendingPathExtension(file.ext)
@@ -54,6 +83,25 @@ enum BatchEdits {
             let result = urls
             DispatchQueue.main.async { done(result) }
         }
+    }
+
+    /// The photo's DNG as shot, if it has one.
+    static func rawData(_ asset: PHAsset) -> Data? {
+        guard let src = sourceData(asset), src.isRaw else { return nil }
+        return src.data
+    }
+
+    /// A captured photo in the other format, keeping its metadata.
+    private static func reencoded(_ data: Data, as format: EditPipeline.Format) -> Data? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        var props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] ?? [:]
+        props[kCGImageDestinationLossyCompressionQuality as String] = format == .heic ? 0.92 : 0.93
+        let type = format == .heic ? UTType.heic : UTType.jpeg
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, type.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
     }
 
     // MARK: - Paste

@@ -26,6 +26,9 @@ struct GalleryView: View {
     @State private var busy: String?
     @State private var toast: String?
     @State private var share: ShareItems?
+    /// Photos waiting for the format answer (asked when any has a RAW).
+    @State private var shareAsk: [PHAsset] = []
+    @State private var askingShare = false
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -113,6 +116,14 @@ struct GalleryView: View {
         .sheet(item: $share) { items in
             ShareSheet(items: items.urls)
                 .ignoresSafeArea()
+        }
+        .confirmationDialog("Share as", isPresented: $askingShare, titleVisibility: .visible) {
+            Button("JPEG") { prepareShare(shareAsk, as: .picture(.jpeg)) }
+            Button("HEIC") { prepareShare(shareAsk, as: .picture(.heic)) }
+            Button("RAW (DNG)") { prepareShare(shareAsk, as: .raw) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ShareText.rawNote(count: shareAsk.count, withRaw: shareAsk.filter { gallery.hasRaw($0) }.count))
         }
     }
 
@@ -222,12 +233,22 @@ struct GalleryView: View {
     }
 
     private func shareSelected() {
-        let jobs = selectedAssets.map { a -> BatchEdits.Job in
+        let assets = selectedAssets
+        if assets.contains(where: { gallery.hasRaw($0) }) {
+            shareAsk = assets
+            askingShare = true
+        } else {
+            prepareShare(assets, as: .picture(.jpeg))
+        }
+    }
+
+    private func prepareShare(_ assets: [PHAsset], as format: BatchEdits.ShareFormat) {
+        let jobs = assets.map { a -> BatchEdits.Job in
             let r = edits.recipe(for: a.localIdentifier)
             return BatchEdits.Job(asset: a, recipe: r, grade: grade(r))
         }
         busy = "PREPARING"
-        BatchEdits.shareFiles(jobs) { urls in
+        BatchEdits.shareFiles(jobs, as: format) { urls in
             busy = nil
             if urls.isEmpty { toast = "Couldn't prepare the photos" } else { share = ShareItems(urls: urls) }
         }
@@ -293,6 +314,22 @@ private struct SelectionMark: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .allowsHitTesting(false)
+    }
+}
+
+enum ShareText {
+    /// Under the format question.
+    static func rawNote(count: Int, withRaw: Int) -> String {
+        let dng = "A DNG is the original as shot: edits don't travel with it."
+        if count > 1 && withRaw < count { return "\(withRaw) of \(count) have a RAW; with RAW (DNG) the rest go as JPEG. " + dng }
+        return dng
+    }
+
+    /// The LUT grade a recipe's profile needs.
+    static func grade(_ r: EditRecipe?, _ luts: LUTStore) -> Grade? {
+        guard let r, let id = r.profileID, let entry = luts.entries.first(where: { $0.id == id }),
+              let g = luts.grade(for: entry) else { return nil }
+        return Grade(lutID: g.lutID, lut: g.lut, space: g.space, intensity: Float(r.profileStrength))
     }
 }
 
@@ -373,6 +410,9 @@ struct AssetPager: View {
     var onShowAll: (() -> Void)? = nil
     @State private var hasRaw = false
     @State private var exif = PhotoInfo()
+    @State private var sharing = false
+    @State private var askingShare = false
+    @State private var share: ShareItems?
 
     private var current: PHAsset? {
         gallery.assets.indices.contains(index) ? gallery.assets[index] : nil
@@ -442,6 +482,19 @@ struct AssetPager: View {
                 .foregroundStyle(Color(hex: 0xBDBDBD))
                 .accessibilityLabel("Delete")
                 Spacer()
+                Button {
+                    if hasRaw { askingShare = true } else { shareCurrent(.picture(.jpeg)) }
+                } label: {
+                    Group {
+                        if sharing { ProgressView().tint(Theme.text) }
+                        else { Image(systemName: "square.and.arrow.up").font(.system(size: 19, weight: .light)) }
+                    }
+                    .frame(width: 44, height: 44)
+                }
+                .foregroundStyle(Theme.text)
+                .disabled(sharing || current == nil)
+                .accessibilityLabel("Share")
+                Spacer()
                 Button { if let a = current { gallery.toggleFavorite(a) } } label: {
                     let fav = current?.isFavorite == true
                     Image(systemName: fav ? "heart.fill" : "heart")
@@ -470,7 +523,7 @@ struct AssetPager: View {
                     Color.clear.frame(width: 56, height: 48)
                 }
             }
-            .padding(.horizontal, 40)
+            .padding(.horizontal, 28)
             .padding(.vertical, 12)
         }
         .background(Color.black.ignoresSafeArea())
@@ -481,9 +534,30 @@ struct AssetPager: View {
             ProcessView(asset: t.asset).environmentObject(luts).environmentObject(edits)
                 .environment(\.goToCamera, goToCamera)
         }
+        .confirmationDialog("Share as", isPresented: $askingShare, titleVisibility: .visible) {
+            Button("JPEG") { shareCurrent(.picture(.jpeg)) }
+            Button("HEIC") { shareCurrent(.picture(.heic)) }
+            Button("RAW (DNG)") { shareCurrent(.raw) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ShareText.rawNote(count: 1, withRaw: 1))
+        }
+        .sheet(item: $share) { items in
+            ShareSheet(items: items.urls).ignoresSafeArea()
+        }
         .onChange(of: gallery.assets.count) {
             if gallery.assets.isEmpty { dismiss() }
             else if index >= gallery.assets.count { index = gallery.assets.count - 1 }
+        }
+    }
+
+    private func shareCurrent(_ format: BatchEdits.ShareFormat) {
+        guard let a = current else { return }
+        let r = edits.recipe(for: a.localIdentifier)
+        sharing = true
+        BatchEdits.shareFiles([BatchEdits.Job(asset: a, recipe: r, grade: ShareText.grade(r, luts))], as: format) { urls in
+            sharing = false
+            if !urls.isEmpty { share = ShareItems(urls: urls) }
         }
     }
 

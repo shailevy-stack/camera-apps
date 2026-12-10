@@ -101,7 +101,7 @@ enum EditPipeline {
             image = ErrorDeveloper.look(image, mode: mode, toned: true, strength: r.lookStrength)
         }
         image = color(image, r)
-        if r.invert { image = inverted(image) }
+        if r.invert > 0.001 { image = solarized(image, amount: r.invert) }
         if r.hasCurves { image = curves(image, r) }
         if r.halation > 0 { image = halation(image, r) }
         if r.melt > 0 { image = melt(image, r) }
@@ -151,12 +151,22 @@ enum EditPipeline {
         return turned.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
-    /// A negative: every channel flipped in display (sRGB) values, so midtones stay midtones.
-    private static func inverted(_ input: CIImage) -> CIImage {
-        encoded(input) { enc in
-            let f = CIFilter.colorInvert()
-            f.inputImage = enc.cropped(to: input.extent)
-            return f.outputImage
+    /// Solarize, per channel in display (sRGB) values: tones below the threshold (1 − amount) are
+    /// stretched up to white, tones above it flip back down to black. amount 1 = a plain negative.
+    private static let solarize = CIColorKernel(source: """
+        kernel vec4 errSolarize(__sample s, float th) {
+            vec3 c = clamp(s.rgb, 0.0, 1.0);
+            vec3 up = c / max(th, 0.0001);
+            vec3 down = (1.0 - c) / max(1.0 - th, 0.0001);
+            return vec4(mix(up, down, step(vec3(th), c)), s.a);
+        }
+        """)
+
+    private static func solarized(_ input: CIImage, amount: Double) -> CIImage {
+        guard let k = solarize else { return input }
+        let th = Float(1 - min(max(amount, 0), 1))
+        return encoded(input) { enc in
+            k.apply(extent: input.extent, arguments: [enc.cropped(to: input.extent), th])
         }
     }
 

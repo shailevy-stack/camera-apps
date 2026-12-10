@@ -25,6 +25,9 @@ struct GalleryView: View {
     @State private var message: String?
     @State private var share: ShareItems?
     @State private var confirmClear = false
+    /// Photos waiting for the RAW-or-JPG answer.
+    @State private var shareAsk: [PHAsset] = []
+    @State private var askingShare = false
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -130,6 +133,13 @@ struct GalleryView: View {
             ShareSheet(items: items.urls)
                 .ignoresSafeArea()
         }
+        .confirmationDialog("SHARE AS", isPresented: $askingShare, titleVisibility: .visible) {
+            Button("JPG") { prepareShare(shareAsk, raw: false) }
+            Button("RAW (DNG)") { prepareShare(shareAsk, raw: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ShareText.rawNote(count: shareAsk.count, withRaw: shareAsk.filter { gallery.hasRaw($0) }.count))
+        }
         .confirmationDialog("Clear the RAW errorcam keeps for PROCESS?", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("Clear \(keptText)", role: .destructive) { gallery.clearKept() }
         } message: {
@@ -231,8 +241,18 @@ struct GalleryView: View {
     }
 
     private func shareSelected() {
+        let assets = selectedAssets
+        if assets.contains(where: { gallery.hasRaw($0) }) {
+            shareAsk = assets
+            askingShare = true
+        } else {
+            prepareShare(assets, raw: false)
+        }
+    }
+
+    private func prepareShare(_ assets: [PHAsset], raw: Bool) {
         busy = "PREPARING…"
-        gallery.shareFiles(selectedAssets) { urls in
+        gallery.shareFiles(assets, raw: raw) { urls in
             busy = nil
             if urls.isEmpty { message = "ERR could not prepare the files" } else { share = ShareItems(urls: urls) }
         }
@@ -289,6 +309,15 @@ private struct SelectionMark: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .allowsHitTesting(false)
+    }
+}
+
+enum ShareText {
+    /// Under the RAW-or-JPG question.
+    static func rawNote(count: Int, withRaw: Int) -> String {
+        let dng = "The DNG is the original as shot: edits don't travel with it."
+        if count > 1 && withRaw < count { return "\(withRaw) of \(count) have a RAW; the rest go as JPG. " + dng }
+        return dng
     }
 }
 
@@ -364,6 +393,9 @@ struct AssetPager: View {
     @State private var masterKind: String?
     private var hasMaster: Bool { masterKind != nil }
     @State private var showProcess = false
+    @State private var sharing = false
+    @State private var askingShare = false
+    @State private var share: ShareItems?
 
     private var current: PHAsset? {
         gallery.assets.indices.contains(index) ? gallery.assets[index] : nil
@@ -436,6 +468,19 @@ struct AssetPager: View {
                 .foregroundStyle(Theme.muted)
                 .accessibilityLabel("Delete")
                 Spacer()
+                Button {
+                    if hasRaw { askingShare = true } else { shareCurrent(raw: false) }
+                } label: {
+                    Group {
+                        if sharing { ProgressView().tint(Theme.text) }
+                        else { Image(systemName: "square.and.arrow.up").font(.system(size: 19, weight: .light)) }
+                    }
+                    .frame(width: 44, height: 44)
+                }
+                .foregroundStyle(Theme.text)
+                .disabled(sharing || current == nil)
+                .accessibilityLabel("Share")
+                Spacer()
                 Button { if let a = current { gallery.toggleFavorite(a) } } label: {
                     let fav = current?.isFavorite == true
                     Image(systemName: fav ? "heart.fill" : "heart")
@@ -460,11 +505,30 @@ struct AssetPager: View {
         .fullScreenCover(isPresented: $showProcess) {
             if let a = current { ProcessView(asset: a) }
         }
+        .confirmationDialog("SHARE AS", isPresented: $askingShare, titleVisibility: .visible) {
+            Button("JPG") { shareCurrent(raw: false) }
+            Button("RAW (DNG)") { shareCurrent(raw: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ShareText.rawNote(count: 1, withRaw: 1))
+        }
+        .sheet(item: $share) { items in
+            ShareSheet(items: items.urls).ignoresSafeArea()
+        }
         .onAppear(perform: refresh)
         .onChange(of: index) { refresh() }
         .onChange(of: gallery.assets.count) {
             if gallery.assets.isEmpty { dismiss() }
             else if index >= gallery.assets.count { index = gallery.assets.count - 1 }
+        }
+    }
+
+    private func shareCurrent(raw: Bool) {
+        guard let a = current else { return }
+        sharing = true
+        gallery.shareFiles([a], raw: raw) { urls in
+            sharing = false
+            if !urls.isEmpty { share = ShareItems(urls: urls) }
         }
     }
 

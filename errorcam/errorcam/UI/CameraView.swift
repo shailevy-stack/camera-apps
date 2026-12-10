@@ -541,7 +541,12 @@ private struct MultiPanel: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 0) {
                 CapsLabel(text: "MULTI", color: Theme.accent).frame(width: 58, alignment: .leading)
-                BoxedSegments(options: Array(1...5), selection: $camera.multiCount) { $0 == 1 ? "OFF" : "×\($0)" }
+                BoxedSegments(options: Array(1...5),
+                              selection: Binding(get: { camera.multiCount },
+                                                 set: { n in
+                                                     camera.multiCount = n
+                                                     if n == 1 { close() }      // OFF also closes the panel
+                                                 })) { $0 == 1 ? "OFF" : "×\($0)" }
                 Spacer(minLength: 0)
                 Button(action: close) {
                     Text("[X]").font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)

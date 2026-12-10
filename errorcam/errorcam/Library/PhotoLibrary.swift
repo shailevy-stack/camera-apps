@@ -170,8 +170,10 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
 
     // MARK: Share
 
-    /// The photos as they look now (edits included), as files for the share sheet, in order.
-    func shareFiles(_ assets: [PHAsset], done: @escaping ([URL]) -> Void) {
+    /// Files for the share sheet, in order. By default each photo as errorcam exports it: the JPG as it
+    /// looks now (its edit included — errorcam writes edits into Photos with the export render).
+    /// `raw`: photos that have a DNG send the DNG (the original as shot) instead; the rest send the JPG.
+    func shareFiles(_ assets: [PHAsset], raw: Bool = false, done: @escaping ([URL]) -> Void) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("share", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -186,31 +188,69 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
             used.insert(name)
             return name
         }
-        let o = PHImageRequestOptions()
-        o.isNetworkAccessAllowed = true
-        o.version = .current
-        o.deliveryMode = .highQualityFormat
         let group = DispatchGroup()
         let lock = NSLock()
         let urls = Box([Int: URL]())
+        func keep(_ data: Data, _ name: String, _ ext: String, _ i: Int) {
+            let url = dir.appendingPathComponent(name).appendingPathExtension(ext)
+            guard (try? data.write(to: url)) != nil else { return }
+            lock.lock()
+            urls.value[i] = url
+            lock.unlock()
+        }
         for (i, asset) in assets.enumerated() {
             group.enter()
             let name = names[i]
+            if raw, let res = Self.rawResource(asset) {
+                let buffer = Box(Data())
+                let o = PHAssetResourceRequestOptions()
+                o.isNetworkAccessAllowed = true
+                PHAssetResourceManager.default().requestData(for: res, options: o, dataReceivedHandler: { chunk in
+                    buffer.value.append(chunk)
+                }, completionHandler: { error in
+                    if error == nil { keep(buffer.value, name, "dng", i) }
+                    group.leave()
+                })
+                continue
+            }
+            let o = PHImageRequestOptions()
+            o.isNetworkAccessAllowed = true
+            o.version = .current
+            o.deliveryMode = .highQualityFormat
             PHImageManager.default().requestImageDataAndOrientation(for: asset, options: o) { data, uti, _, _ in
                 defer { group.leave() }
                 guard let data else { return }
-                let ext = uti.flatMap { UTType($0)?.preferredFilenameExtension } ?? "jpg"
-                let url = dir.appendingPathComponent(name).appendingPathExtension(ext)
-                guard (try? data.write(to: url)) != nil else { return }
-                lock.lock()
-                urls.value[i] = url
-                lock.unlock()
+                if let uti, UTType(uti)?.conforms(to: .jpeg) == true {
+                    keep(data, name, "jpg", i)
+                } else if let jpeg = Self.jpeg(from: data) {
+                    keep(jpeg, name, "jpg", i)              // anything else becomes the JPG errorcam exports
+                }
             }
         }
         group.notify(queue: .main) {
             let found = urls.value
             done(found.keys.sorted().compactMap { found[$0] })
         }
+    }
+
+    /// The photo's DNG, if it has one.
+    nonisolated static func rawResource(_ asset: PHAsset) -> PHAssetResource? {
+        let resources = PHAssetResource.assetResources(for: asset)
+        return resources.first(where: { $0.uniformTypeIdentifier == "com.adobe.raw-image" })
+            ?? resources.first(where: { $0.type == .alternatePhoto })
+    }
+
+    /// Re-encoded as JPEG, keeping its metadata.
+    nonisolated private static func jpeg(from data: Data) -> Data? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] ?? [:]
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        var p = props
+        p[kCGImageDestinationLossyCompressionQuality as String] = 0.93
+        CGImageDestinationAddImage(dest, image, p as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
     }
 
     func hasRaw(_ asset: PHAsset) -> Bool {

@@ -24,6 +24,12 @@ struct ProcessView: View {
     @State private var toast: String?
     /// In the Crop tab: showing the cropped result (CROP pressed) instead of the frame over the whole photo.
     @State private var cropApplied = false
+    /// Pinch-zoom of the photo (not while the crop frame is up: there a pinch sets the frame).
+    @State private var zoom = ZoomPan()
+    @State private var pinchStart: ZoomPan?
+    @State private var panStart: CGSize?
+    @State private var cropPinchStart: CropRect?
+    @Environment(\.displayScale) private var displayScale
 
     enum Panel: String, CaseIterable, Identifiable {
         case profile = "PROFILE", light = "LIGHT", color = "COLOR", curve = "CURVE", split = "SPLIT TONE",
@@ -46,6 +52,7 @@ struct ProcessView: View {
             setTiles(p == .profile)
             cropApplied = false
             engine.setCropEditing(p == .crop)
+            zoom = ZoomPan()
         }
         .onChange(of: recipe) { _, new in
             guard loaded else { return }
@@ -139,12 +146,115 @@ struct ProcessView: View {
 
     // MARK: - Image
 
+    /// The crop frame is up (a pinch sets the frame then, not the view).
+    private var framing: Bool { panel == .crop && !cropApplied }
+
+    /// Width ÷ height of the picture on screen: the whole turned photo while framing, else the crop.
+    private var displayAspect: CGFloat {
+        let s = shownSize
+        guard s.width > 0, s.height > 0 else { return 0 }
+        let c = framing ? CropRect.full : (recipe.crop ?? .full)
+        return (s.width * CGFloat(c.w)) / (s.height * CGFloat(c.h))
+    }
+
     private var imageArea: some View {
+        GeometryReader { geo in
+            let bounds = geo.size
+            let fit = ZoomPan.fitted(displayAspect, in: bounds)
+            imageLayers(bounds: bounds, fit: fit)
+                .frame(width: bounds.width, height: bounds.height)
+                .clipped()
+                .contentShape(Rectangle())
+                // Zoomed in: one finger drags to look around.
+                .gesture(DragGesture(minimumDistance: 4)
+                    .onChanged { g in
+                        if panStart == nil { panStart = zoom.offset }
+                        guard let start = panStart else { return }
+                        zoom.offset = CGSize(width: start.width + g.translation.width,
+                                             height: start.height + g.translation.height)
+                        zoom.clamp(fitted: fit, bounds: bounds)
+                    }
+                    .onEnded { _ in panStart = nil },
+                         including: zoom.isZoomed ? .all : .subviews)
+                // Two fingers: zoom the view (while framing: the frame zooms in on the photo instead).
+                .simultaneousGesture(MagnifyGesture()
+                    .onChanged { v in
+                        if framing {
+                            pinchFrame(v.magnification)
+                        } else {
+                            if pinchStart == nil { pinchStart = zoom }
+                            guard let start = pinchStart else { return }
+                            zoom = ZoomPan.zoomed(from: start, to: start.scale * v.magnification,
+                                                  anchor: v.startLocation, fitted: fit, bounds: bounds)
+                        }
+                    }
+                    .onEnded { _ in
+                        pinchStart = nil
+                        cropPinchStart = nil
+                    })
+                // Double-tap: in to 3× where tapped, or back to the whole photo.
+                .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { t in
+                    guard !framing, engine.ready else { return }
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        zoom = zoom.isZoomed ? ZoomPan()
+                            : ZoomPan.zoomed(from: ZoomPan(), to: 3, anchor: t.location, fitted: fit, bounds: bounds)
+                    }
+                })
+                // When the view settles, render what's on screen sharp from the full-size file.
+                .task(id: DetailKey(zoom: zoom, version: engine.version, original: showOriginal, framing: framing)) {
+                    guard zoom.isZoomed, !showOriginal, !framing, loaded else { return }
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                    let n = zoom.visible(fitted: fit, bounds: bounds)
+                    engine.requestDetail(recipe, grade: grade(recipe), rect: n,
+                                         maxPixels: n.width * fit.width * zoom.scale * displayScale)
+                }
+        }
+    }
+
+    private struct DetailKey: Equatable {
+        let zoom: ZoomPan
+        let version: Int
+        let original: Bool
+        let framing: Bool
+    }
+
+    /// While framing, a pinch zooms the frame in on the photo (spread = tighter crop), about its centre,
+    /// keeping its shape.
+    private func pinchFrame(_ magnification: CGFloat) {
+        if cropPinchStart == nil {
+            editCrop()
+            cropPinchStart = recipe.crop ?? .full
+        }
+        let m = Double(magnification)
+        guard let c = cropPinchStart, c.w > 0, c.h > 0, m > 0 else { return }
+        let lo: Double = max(0.05 / c.w, 0.05 / c.h)
+        let hi: Double = min(1 / c.w, 1 / c.h)
+        let f: Double = min(max(1 / m, lo), hi)
+        let w = c.w * f, h = c.h * f
+        let cx = c.x + c.w / 2, cy = c.y + c.h / 2
+        let r = CropRect(x: min(max(cx - w / 2, 0), 1 - w), y: min(max(cy - h / 2, 0), 1 - h), w: w, h: h)
+        recipe.crop = r.isFull ? nil : r
+    }
+
+    private func imageLayers(bounds: CGSize, fit: CGSize) -> some View {
         ZStack {
             Color.black
-            EditorCanvas(renderer: engine.renderer)
-                .opacity(engine.ready ? 1 : 0)
-            if panel == .crop && engine.ready && !cropApplied {
+            ZStack {
+                EditorCanvas(renderer: engine.renderer)
+                    .frame(width: fit.width, height: fit.height)
+                // Zoomed in: the visible part, sharp from the full-resolution file.
+                if zoom.isZoomed, !showOriginal, let d = engine.detail {
+                    Image(decorative: d.image, scale: 1).resizable()
+                        .frame(width: d.rect.width * fit.width, height: d.rect.height * fit.height)
+                        .position(x: d.rect.midX * fit.width, y: d.rect.midY * fit.height)
+                }
+            }
+            .frame(width: fit.width, height: fit.height)
+            .scaleEffect(zoom.scale)
+            .offset(zoom.offset)
+            .opacity(engine.ready ? 1 : 0)
+            if framing && engine.ready {
                 CropOverlay(crop: Binding(get: { recipe.crop ?? .full },
                                           set: { recipe.crop = $0.isFull ? nil : $0 }),
                             ratio: cropRatio, imageSize: shownSize)
@@ -175,6 +285,15 @@ struct ProcessView: View {
                         }
                     }
                 }
+                if zoom.isZoomed && !showOriginal {
+                    HStack {
+                        Text(String(format: "%.1f×", zoom.scale))
+                            .font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(Theme.text)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                        Spacer()
+                    }
+                }
                 Spacer()
                 if let toast {
                     Text(toast).font(.system(size: 12)).foregroundStyle(Theme.text)
@@ -190,11 +309,13 @@ struct ProcessView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        // Press and hold: compare with the photo as shot.
+        // Press and hold: compare with the photo as shot (not while zoomed: a finger then pans).
         .onLongPressGesture(minimumDuration: 0.12, maximumDistance: 40, perform: {}, onPressingChanged: { on in
-            guard panel != .crop else { return }
-            showOriginal = on
-            engine.setShowOriginal(on)
+            guard panel != .crop, !(on && zoom.isZoomed) else { return }
+            if showOriginal != on {
+                showOriginal = on
+                engine.setShowOriginal(on)
+            }
         })
     }
 

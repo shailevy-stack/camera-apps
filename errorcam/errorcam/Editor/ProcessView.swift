@@ -20,6 +20,12 @@ final class ProcessModel: ObservableObject {
     @Published var message: String?
     /// While cropping, the preview shows the whole frame.
     @Published var showWholeFrame = false { didSet { if showWholeFrame != oldValue { render() } } }
+    /// Zoomed in: the visible part rendered sharp from the full-resolution photo.
+    @Published private(set) var detail: ZoomDetail?
+    /// Goes up with every new preview (a stale sharp patch is dropped then).
+    @Published private(set) var version = 0
+    private let detailQueue = DispatchQueue(label: "errorcam.detail", qos: .userInitiated)
+    private var detailGen = 0
 
     /// What the photo carries now; leaving the editor writes the photo only if this changed.
     private var committed = EditRecipe()
@@ -65,6 +71,9 @@ final class ProcessModel: ObservableObject {
     /// Latest-wins rendering: while one frame renders, only the newest recipe waits.
     private func render() {
         guard let preview else { return }
+        version += 1
+        detailGen += 1
+        detail = nil
         pending = recipe
         guard !rendering else { return }
         rendering = true
@@ -83,6 +92,33 @@ final class ProcessModel: ObservableObject {
                 DispatchQueue.main.async { self.image = img }
             }
         }
+    }
+
+    /// Render `n` (normalised, top-left origin, on the picture as shown) from the full-resolution
+    /// photo, about `maxPixels` wide. The newest request wins.
+    func requestDetail(_ n: CGRect, maxPixels: CGFloat) {
+        guard let full, n.width > 0, n.height > 0 else { return }
+        detailGen += 1
+        let gen = detailGen
+        let r = recipe, whole = showWholeFrame
+        detailQueue.async { [weak self] in
+            let out = EditPipeline.process(full, r, crop: !whole)
+            guard let region = detailRegion(n, in: out.extent) else { return }
+            var img = out.cropped(to: region.pixels)
+            let k = min(1, maxPixels / region.pixels.width)
+            if k < 1 { img = img.transformed(by: CGAffineTransform(scaleX: k, y: k)) }
+            guard let cg = EditPipeline.context.createCGImage(img, from: img.extent.integral, format: .RGBA8,
+                                                              colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.detailGen == gen else { return }
+                self.detail = ZoomDetail(image: cg, rect: region.normalized)
+            }
+        }
+    }
+
+    func clearDetail() {
+        detailGen += 1
+        detail = nil
     }
 
     private static func cg(_ img: CIImage) -> UIImage? {
@@ -157,6 +193,12 @@ struct ProcessView: View {
     @State private var curveChannel = 0
     /// In the CROP tab: showing the cropped result ([CROP] pressed) instead of the frame over the whole photo.
     @State private var cropApplied = false
+    /// Pinch-zoom of the photo (not while the crop frame is up: there a pinch sets the frame).
+    @State private var zoom = ZoomPan()
+    @State private var pinchStart: ZoomPan?
+    @State private var panStart: CGSize?
+    @State private var cropPinchStart: CropRect?
+    @Environment(\.displayScale) private var displayScale
 
     init(asset: PHAsset) {
         _model = StateObject(wrappedValue: ProcessModel(asset: asset))
@@ -176,6 +218,7 @@ struct ProcessView: View {
         .onChange(of: tab) { _, t in
             cropApplied = false
             model.showWholeFrame = t == .crop
+            zoom = ZoomPan()
         }
         .overlay(alignment: .top) {
             if let m = model.message {
@@ -216,19 +259,37 @@ struct ProcessView: View {
 
     // MARK: Image
 
+    /// The crop frame is up (a pinch sets the frame then, not the view).
+    private var framing: Bool { tab == .crop && !cropApplied }
+
     private var imageArea: some View {
         GeometryReader { geo in
+            let bounds = geo.size
+            let shown = showOriginal ? model.original : model.image
+            let aspect = shown.map { $0.size.width / max($0.size.height, 1) } ?? model.shownAspect
+            let fit = ZoomPan.fitted(aspect, in: bounds)
             ZStack {
                 Theme.surface
                 if model.failed {
                     Text("ERR could not load this photo").font(Mono.font(12)).foregroundStyle(Theme.accent)
-                } else if let img = (showOriginal ? model.original : model.image) {
-                    Image(uiImage: img).resizable().scaledToFit()
-                        .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
+                } else if let img = shown {
+                    ZStack {
+                        Image(uiImage: img).resizable()
+                            .frame(width: fit.width, height: fit.height)
+                        // Zoomed in: the visible part, sharp from the full-resolution photo.
+                        if zoom.isZoomed, !showOriginal, let d = model.detail {
+                            Image(decorative: d.image, scale: 1).resizable()
+                                .frame(width: d.rect.width * fit.width, height: d.rect.height * fit.height)
+                                .position(x: d.rect.midX * fit.width, y: d.rect.midY * fit.height)
+                        }
+                    }
+                    .frame(width: fit.width, height: fit.height)
+                    .scaleEffect(zoom.scale)
+                    .offset(zoom.offset)
                 } else {
                     Text("DEVELOPING…").font(Mono.font(12, bold: true)).foregroundStyle(Theme.muted)
                 }
-                if tab == .crop, !cropApplied, model.image != nil {
+                if framing, model.image != nil {
                     CropOverlay(crop: Binding(get: { model.recipe.crop ?? .full },
                                               set: { model.recipe.crop = $0.isFull ? nil : $0 }),
                                 aspect: aspectValue, imageAspect: model.shownAspect, bounds: geo.size)
@@ -238,6 +299,12 @@ struct ProcessView: View {
                 } else if tab != .crop {
                     VStack {
                         HStack(spacing: 6) {
+                            if zoom.isZoomed {
+                                Text(String(format: "%.1f×", zoom.scale))
+                                    .font(Mono.font(10, bold: true)).foregroundStyle(Theme.text)
+                                    .padding(.horizontal, 6).padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.55))
+                            }
                             Spacer()
                             overlayButton("[COPY]") {
                                 clipboard.copy(model.recipe)
@@ -253,13 +320,88 @@ struct ProcessView: View {
                     .padding(8)
                 }
             }
+            .frame(width: bounds.width, height: bounds.height)
+            .clipped()
             .contentShape(Rectangle())
-            // Hold the photo to see it without edits (not while cropping: the frame takes the touches).
+            // One finger: hold to see the photo without edits; zoomed in, drag to look around.
+            // (While framing, the crop frame takes the touches.)
             .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in showOriginal = true }
-                .onEnded { _ in showOriginal = false },
-                     including: tab == .crop && !cropApplied ? .subviews : .all)
+                .onChanged { g in
+                    if zoom.isZoomed {
+                        showOriginal = false
+                        if panStart == nil { panStart = zoom.offset }
+                        guard let start = panStart else { return }
+                        zoom.offset = CGSize(width: start.width + g.translation.width,
+                                             height: start.height + g.translation.height)
+                        zoom.clamp(fitted: fit, bounds: bounds)
+                    } else if pinchStart == nil && cropPinchStart == nil {
+                        showOriginal = true
+                    }
+                }
+                .onEnded { _ in
+                    showOriginal = false
+                    panStart = nil
+                },
+                     including: framing ? .subviews : .all)
+            // Two fingers: zoom the view (while framing: the frame zooms in on the photo instead).
+            .simultaneousGesture(MagnifyGesture()
+                .onChanged { v in
+                    showOriginal = false
+                    if framing {
+                        pinchFrame(v.magnification)
+                    } else {
+                        if pinchStart == nil { pinchStart = zoom }
+                        guard let start = pinchStart else { return }
+                        zoom = ZoomPan.zoomed(from: start, to: start.scale * v.magnification,
+                                              anchor: v.startLocation, fitted: fit, bounds: bounds)
+                    }
+                }
+                .onEnded { _ in
+                    pinchStart = nil
+                    cropPinchStart = nil
+                })
+            // Double-tap: in to 3× where tapped, or back to the whole photo.
+            .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { t in
+                guard !framing else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    zoom = zoom.isZoomed ? ZoomPan()
+                        : ZoomPan.zoomed(from: ZoomPan(), to: 3, anchor: t.location, fitted: fit, bounds: bounds)
+                }
+            })
+            // When the view settles, render what's on screen sharp.
+            .task(id: DetailKey(zoom: zoom, version: model.version, original: showOriginal, framing: framing)) {
+                guard zoom.isZoomed, !showOriginal, !framing else { return }
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                let n = zoom.visible(fitted: fit, bounds: bounds)
+                model.requestDetail(n, maxPixels: n.width * fit.width * zoom.scale * displayScale)
+            }
         }
+    }
+
+    private struct DetailKey: Equatable {
+        let zoom: ZoomPan
+        let version: Int
+        let original: Bool
+        let framing: Bool
+    }
+
+    /// While framing, a pinch zooms the frame in on the photo (spread = tighter crop), about its centre,
+    /// keeping its shape.
+    private func pinchFrame(_ magnification: CGFloat) {
+        if cropPinchStart == nil {
+            editCrop()
+            cropPinchStart = model.recipe.crop ?? .full
+        }
+        let m = Double(magnification)
+        guard let c = cropPinchStart, c.w > 0, c.h > 0, m > 0 else { return }
+        let lo: Double = max(0.05 / c.w, 0.05 / c.h)
+        let hi: Double = min(1 / c.w, 1 / c.h)
+        let f: Double = min(max(1 / m, lo), hi)
+        let w = c.w * f, h = c.h * f
+        let cx = c.x + c.w / 2, cy = c.y + c.h / 2
+        let r = CropRect(x: min(max(cx - w / 2, 0), 1 - w), y: min(max(cy - h / 2, 0), 1 - h), w: w, h: h)
+        model.recipe.crop = r.isFull ? nil : r
     }
 
     private func overlayButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -306,11 +448,8 @@ struct ProcessView: View {
                 SliderRow(title: "TINT", value: $model.recipe.tint)
                 SliderRow(title: "VIBRANCE", value: $model.recipe.vibrance)
                 SliderRow(title: "SATURATION", value: $model.recipe.saturation)
-                HStack {
-                    CapsLabel(text: "INVERT")
-                    Spacer()
-                    BoxedSegments(options: [false, true], selection: $model.recipe.invert) { $0 ? "NEGATIVE" : "OFF" }
-                }
+                // 0 = off, 100 = a full negative; in between the highlights flip first (solarize).
+                SliderRow(title: "INVERT", value: $model.recipe.invert, range: 0...1)
                 HStack {
                     CapsLabel(text: "LOOK")
                     Spacer()

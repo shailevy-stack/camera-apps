@@ -725,7 +725,10 @@ private struct MultiPanel: View {
 
             HStack(spacing: 6) {
                 ForEach(1...5, id: \.self) { n in
-                    chip(n == 1 ? "OFF" : "×\(n)", selected: camera.multiCount == n) { camera.multiCount = n }
+                    chip(n == 1 ? "OFF" : "×\(n)", selected: camera.multiCount == n) {
+                        camera.multiCount = n
+                        if n == 1 { close() }          // OFF also closes the panel
+                    }
                 }
             }
 

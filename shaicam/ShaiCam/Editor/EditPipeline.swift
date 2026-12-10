@@ -825,6 +825,17 @@ final class ProcessEngine: ObservableObject {
     private var pending: (EditRecipe, Grade?)?
     private var rendering = false
 
+    // Zoom: the visible part rendered sharp from the full-resolution photo.
+    /// Main thread.
+    @Published private(set) var detail: ZoomDetail?
+    /// Goes up with every render request (a stale sharp patch is dropped then). Main thread.
+    @Published private(set) var version = 0
+    private var detailGen = 0
+    private let detailQueue = DispatchQueue(label: "ws.shai.cam.detail", qos: .userInitiated)
+    // detailQueue-confined: the full-resolution source (opened on the first zoom) and its LUT.
+    private var fullSource: EditSource?
+    private var detailApplier: LUTApplier?
+
     func load(asset: PHAsset, completion: @escaping () -> Void) {
         let resources = PHAssetResource.assetResources(for: asset)
         if let res = resources.first(where: { $0.uniformTypeIdentifier == "com.adobe.raw-image" })
@@ -902,6 +913,9 @@ final class ProcessEngine: ObservableObject {
     /// Latest request wins; requests in between are skipped. Building the image graph is cheap —
     /// the GPU work happens in the view, which only ever draws the newest one.
     func render(_ recipe: EditRecipe, grade: Grade?) {
+        version += 1
+        detailGen += 1
+        detail = nil
         queue.async { [self] in
             pending = (recipe, grade)
             guard !rendering else { return }
@@ -926,6 +940,51 @@ final class ProcessEngine: ObservableObject {
             }
             rendering = false
         }
+    }
+
+    /// Main thread. Render `n` (normalised, top-left origin, on the cropped picture) at full resolution,
+    /// about `maxPixels` wide — the same processing as the preview, from the full-size file.
+    func requestDetail(_ r: EditRecipe, grade: Grade?, rect n: CGRect, maxPixels: CGFloat) {
+        guard let data = sourceData, n.width > 0, n.height > 0 else { return }
+        detailGen += 1
+        let gen = detailGen
+        let isRaw = self.isRaw
+        detailQueue.async { [weak self] in
+            guard let self else { return }
+            if self.fullSource == nil {
+                self.fullSource = EditSource(data: data, isRaw: isRaw, previewSide: nil)
+            }
+            guard let src = self.fullSource, let developed = src.developed(r) else { return }
+            let base = self.queue.sync { self.peak }
+            let p = base * Float(pow(2, r.baseExposure))
+            var out = EditPipeline.process(developed, r, applier: nil, peak: p, stopBeforeProfile: true, noise: src.noise)
+            if let grade {
+                if let a = self.detailApplier, a.lutID == grade.lutID, a.space == grade.space {
+                    a.intensity = grade.intensity
+                } else {
+                    self.detailApplier = LUTApplier(grade: grade)
+                }
+                if let a = self.detailApplier { out = a.apply(out) }
+            }
+            out = EditPipeline.finishing(out, r).cropped(to: developed.extent)
+            out = EditPipeline.framed(out, r)
+            guard let region = detailRegion(n, in: out.extent) else { return }
+            var img = out.cropped(to: region.pixels)
+            let k = min(1, maxPixels / region.pixels.width)
+            if k < 1 { img = img.transformed(by: CGAffineTransform(scaleX: k, y: k)) }
+            guard let cg = self.renderer.context.createCGImage(img, from: img.extent.integral, format: .RGBA8,
+                                                                 colorSpace: CGColorSpace(name: CGColorSpace.displayP3))
+            else { return }
+            DispatchQueue.main.async {
+                guard self.detailGen == gen else { return }
+                self.detail = ZoomDetail(image: cg, rect: region.normalized)
+            }
+        }
+    }
+
+    func clearDetail() {
+        detailGen += 1
+        detail = nil
     }
 
     /// JPEG of the current edit (screen size), for the gallery.

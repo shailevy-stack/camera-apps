@@ -15,7 +15,9 @@ struct EditRecipe: Codable, Equatable {
     var vibrance: Double = 0
     var saturation: Double = 0
     /// The picture as a negative (applied after the colour sliders, before the curve).
-    var invert: Bool = false
+    /// Solarize towards a negative, 0…1: 0 = off, 1 = a full negative. In between, tones above a
+    /// threshold flip (the darkroom Sabattier effect). Older recipes stored a switch: on = 1.
+    var invert: Double = 0
     /// "COL", "B&W" or "NONE"; nil = as shot.
     var look: String? = nil
     var lookStrength: Double = 1      // 0…1
@@ -63,7 +65,11 @@ struct EditRecipe: Codable, Equatable {
         melt = v(.melt, d.melt); meltSize = v(.meltSize, d.meltSize)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)) ?? nil
         cropAspect = (try? c.decodeIfPresent(String.self, forKey: .cropAspect)) ?? nil
-        invert = v(.invert, d.invert)
+        if let amount = try? c.decodeIfPresent(Double.self, forKey: .invert) {
+            invert = amount
+        } else if let on = try? c.decodeIfPresent(Bool.self, forKey: .invert) {
+            invert = on ? 1 : 0
+        }
         rotation = v(.rotation, d.rotation)
         mirrored = v(.mirrored, d.mirrored)
         straighten = v(.straighten, d.straighten)
