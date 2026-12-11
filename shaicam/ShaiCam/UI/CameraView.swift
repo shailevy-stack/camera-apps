@@ -114,6 +114,9 @@ struct CameraView: View {
                 .frame(minHeight: 156, maxHeight: .infinity, alignment: .top)
                 .clipped()
             }
+            // Our own button look everywhere here (no Button Shapes pills); menus open from the same buttons.
+            .buttonStyle(BareButtonStyle())
+            .menuStyle(.button)
 
             if let message = camera.errorMessage {
                 VStack {
@@ -307,7 +310,7 @@ private struct TopBar: View {
     @Binding var showLUTManager: Bool
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Menu {
                 Picker("RAW format", selection: $camera.rawMode) {
                     if camera.proRAWSupported {
@@ -325,6 +328,8 @@ private struct TopBar: View {
                         .font(.system(size: 11)).tracking(0.9)
                         .foregroundStyle(Theme.secondary)
                 }
+                .lineLimit(1)
+                .fixedSize()                       // one line, always (narrow screens: Display Zoom, mini)
                 .frame(height: 44)
             }
 
@@ -341,10 +346,12 @@ private struct TopBar: View {
                 Text(camera.multiCount > 1 ? "HEIC ONLY" : camera.saveMode.rawValue.uppercased())
                     .font(.system(size: 11)).tracking(0.9)
                     .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
                     .frame(height: 44)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button { camera.toggleFront() } label: {
                 Image(systemName: "arrow.triangle.2.circlepath")
@@ -508,6 +515,7 @@ private struct InfoStrip: View {
                     VStack(spacing: 5) {
                         HStack(spacing: 4) {
                             CapsLabel(text: p.title)
+                                .lineLimit(1).minimumScaleFactor(0.7)
                             Circle().fill(manual ? Theme.accent : Color.clear).frame(width: 4, height: 4)
                         }
                         Text(camera.valueLabel(p))
@@ -522,7 +530,7 @@ private struct InfoStrip: View {
                         Rectangle().fill(active == p ? Theme.accent : Color.clear).frame(height: 1)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BareButtonStyle())
             }
         }
         .frame(height: 64)
@@ -549,7 +557,7 @@ private struct ParamDial: View {
                     .background(camera.isAuto(param) ? Theme.accent : Color.clear, in: Capsule())
                     .overlay(Capsule().stroke(camera.isAuto(param) ? Color.clear : Color(hex: 0x333333)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(BareButtonStyle())
 
             Button { camera.step(param, -1) } label: {
                 Image(systemName: "chevron.left").font(.system(size: 13, weight: .light))
@@ -611,7 +619,7 @@ private struct LensRow: View {
                     .foregroundStyle(selected ? Theme.text : Theme.secondary)
                     .frame(minWidth: 46, minHeight: 36)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BareButtonStyle())
                 .accessibilityLabel("\(lens.focal) millimetre")
             }
         }
@@ -633,22 +641,9 @@ private struct BottomBar: View {
     let lookName: String?
 
     var body: some View {
-        ZStack {
-            // The shutter stays in the middle; library on the left, MULTI and LOOK on the right.
-            Button { camera.capture() } label: {
-                ZStack {
-                    Circle().stroke(Theme.text, lineWidth: 1.5).frame(width: 70, height: 70)
-                    Circle().fill(Theme.accent).frame(width: 56, height: 56)
-                    if camera.multiCount > 1 {                // multiple exposure armed
-                        Text("×\(camera.multiCount)")
-                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.bg)
-                    }
-                }
-            }
-            .accessibilityLabel(camera.multiCount > 1 ? "Take multiple exposure" : "Take photo")
-
-            HStack(spacing: 0) {
+        // Three columns: library | shutter | MULTI + LOOK. The side columns are equally wide, so the
+        // shutter stays centred and nothing slides under it, down to 320 pt wide (Display Zoom, mini).
+        HStack(spacing: 8) {
             Button {
                 gallery.reload()
                 if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
@@ -670,39 +665,54 @@ private struct BottomBar: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .accessibilityLabel("Open gallery")
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer()
-
-            Button { showMulti = true } label: {
-                VStack(spacing: 3) {
-                    CapsLabel(text: "MULTI").frame(height: 12)
-                    Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                        .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
-                        .frame(height: 15)
+            Button { camera.capture() } label: {
+                ZStack {
+                    Circle().stroke(Theme.text, lineWidth: 1.5).frame(width: 70, height: 70)
+                    Circle().fill(Theme.accent).frame(width: 56, height: 56)
+                    if camera.multiCount > 1 {                // multiple exposure armed
+                        Text("×\(camera.multiCount)")
+                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Theme.bg)
+                    }
                 }
-                .frame(width: 48, height: 48)
+                .frame(width: 72, height: 72)
             }
-            .accessibilityLabel("Multiple exposure")
-            .padding(.trailing, 12)                      // air between MULTI and LOOK
+            .accessibilityLabel(camera.multiCount > 1 ? "Take multiple exposure" : "Take photo")
 
-            Button { showStrip.toggle() } label: {
-                // Same two fixed lines as MULTI, so the labels line up even when the name shrinks to fit.
-                VStack(spacing: 3) {
-                    CapsLabel(text: "LOOK").frame(height: 12)
-                    Text(lookName?.uppercased() ?? "NONE")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(showStrip ? Theme.accent : Theme.text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                        .frame(height: 15)
+            HStack(spacing: 8) {
+                Button { showMulti = true } label: {
+                    VStack(spacing: 3) {
+                        CapsLabel(text: "MULTI").lineLimit(1).frame(height: 12)
+                        Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
+                            .lineLimit(1)
+                            .frame(height: 15)
+                    }
+                    .frame(width: 44, height: 48)
                 }
-                .frame(width: 66, height: 48)
+                .accessibilityLabel("Multiple exposure")
+
+                Button { showStrip.toggle() } label: {
+                    // Same two fixed lines as MULTI, so the labels line up even when the name shrinks to fit.
+                    VStack(spacing: 3) {
+                        CapsLabel(text: "LOOK").lineLimit(1).frame(height: 12)
+                        Text(lookName?.uppercased() ?? "NONE")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(showStrip ? Theme.accent : Theme.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.5)
+                            .frame(height: 15)
+                    }
+                    .frame(minWidth: 44, maxWidth: 66, minHeight: 48, maxHeight: 48)
+                }
+                .accessibilityLabel(showStrip ? "Hide looks" : "Show looks")
             }
-            .accessibilityLabel(showStrip ? "Hide looks" : "Show looks")
-            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, 22)
+        .padding(.horizontal, 18)
         .padding(.bottom, 10)
     }
 }
@@ -723,6 +733,7 @@ private struct MultiPanel: View {
                 if camera.multiCount > 1 {
                     Text("saved as HEIC only · no RAW")
                         .font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.75)
                 }
                 Spacer()
                 Button(action: close) {
@@ -780,6 +791,6 @@ private struct MultiPanel: View {
                 .background(selected ? Theme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(selected ? Color.clear : Theme.border))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(BareButtonStyle())
     }
 }

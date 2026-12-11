@@ -25,6 +25,16 @@ extension Color {
 }
 
 /// Small spaced capitals used for every label.
+/// The camera screen's buttons: just the label, dimmed while pressed. A style of our own, so iOS's
+/// Button Shapes setting doesn't add its grey pills (they took room and squeezed the bars).
+struct BareButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.55 : 1)
+            .contentShape(Rectangle())
+    }
+}
+
 struct CapsLabel: View {
     let text: String
     var color: Color = Theme.secondary
