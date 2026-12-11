@@ -1018,6 +1018,7 @@ final class CameraController: NSObject, ObservableObject {
             var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
                                          crop: currentZoom, mirror: device?.position == .front)
             options.recipe = recipe
+            if device?.position == .back { options.orientation = DevelopOptions.orientation(forCaptureAngle: shotAngle) }
             options.bridge = bridgeLUT
             // Expose the develop to the camera's metering (the live view), for both RAW kinds:
             // sensor RAW has no Apple rendering, and ProRAW dialled down in Smart HDR comes out about
@@ -1103,6 +1104,7 @@ final class CameraController: NSObject, ObservableObject {
             var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
                                          crop: zoom, mirror: d.position == .front)
             options.recipe = recipe
+            if device?.position == .back { options.orientation = DevelopOptions.orientation(forCaptureAngle: shotAngle) }
             options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
             options.recoverHighlights = true
             let needBig = heic != .mp12 || zoom > 1
@@ -1168,6 +1170,7 @@ final class CameraController: NSObject, ObservableObject {
             var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
                                          crop: zoom, mirror: d.position == .front)
             options.recipe = recipe
+            if device?.position == .back { options.orientation = DevelopOptions.orientation(forCaptureAngle: shotAngle) }
             options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
             options.recoverHighlights = true
             let s = AVCapturePhotoSettings(rawPixelFormatType: format)
