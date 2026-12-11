@@ -160,6 +160,9 @@ final class CameraController: NSObject, ObservableObject {
     private var multiInFlight: MultiExposureCollector?
     /// sessionQueue: the FREE multiple exposure being shot.
     private var freeRun: FreeMultiRun?
+    /// sessionQueue: ended runs still waiting for frames or their develop. The photo output only holds
+    /// its delegate weakly, so without this a run vanished with its last frame in flight.
+    private var freeEnding: [ObjectIdentifier: FreeMultiRun] = [:]
     private var bursting = false
 
     /// main: crop factor of the selected lens (2 for 48 mm).
@@ -1160,7 +1163,9 @@ final class CameraController: NSObject, ObservableObject {
             if self.freeShown == id { self.freeShown = nil; self.freeTaken = 0; self.freeCount = 0 }
         }
         if keep { DispatchQueue.main.async { self.processingCount += 1 } }
+        freeEnding[id] = run
         run.end(keep: keep) { [weak self] result in
+            self?.sessionQueue.async { self?.freeEnding[id] = nil }
             if keep { self?.captureFinished(id: nil, result: result) }
         }
     }
