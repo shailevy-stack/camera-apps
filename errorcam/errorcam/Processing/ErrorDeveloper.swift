@@ -175,6 +175,10 @@ final class FrameStack {
     private static let mean = CIColorKernel(source: """
         kernel vec4 errMean(__sample acc, __sample cur, float k) { return mix(acc, cur, 1.0 / k); }
         """)
+    /// LIVE ND: the viewfinder stream is locked to portrait, so its frames don't carry the phone's turn.
+    /// Clockwise degrees (0 / 90 / 180 / 270) to turn each frame by, set at the press from the shot's rotation.
+    var videoTurn: Double = 0
+
     /// The FREE multiple exposure this exposure belongs to (nil: a photo of its own).
     var free: FreeMultiStack?
 
@@ -204,11 +208,17 @@ final class FrameStack {
             let w = (full.width / crop).rounded(), h = (full.height / crop).rounded()
             image = image.cropped(to: CGRect(x: (full.midX - w / 2).rounded(), y: (full.midY - h / 2).rounded(), width: w, height: h))
         }
-        let e = image.extent
+        if videoTurn != 0 {
+            // Clockwise on screen = negative angle in Core Image's y-up space.
+            image = image.transformed(by: CGAffineTransform(rotationAngle: -videoTurn * .pi / 180))
+        }
+        var e = image.extent
         image = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+        e = CGRect(x: 0, y: 0, width: e.width.rounded(), height: e.height.rounded())
+        image = image.cropped(to: e)
         let w = Int(e.width), h = Int(e.height)
         if acc == nil {
-            log.add(String(format: "video frames %dx%d  push %+.2f", w, h, plan.push))
+            log.add(String(format: "video frames %dx%d  push %+.2f  turn %.0f", w, h, plan.push, videoTurn))
             guard let a = freshBuffer(w, h) else { return false }
             render(image, into: a)
             acc = a

@@ -700,6 +700,15 @@ final class ErrorCamera: NSObject, ObservableObject {
                     d.activeVideoMaxFrameDuration = slot
                 }
                 stack.refMean = videoQueue.sync { viewfinderMean }
+                // The stream is portrait-locked: turn its frames the way the phone is held.
+                if let shot = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture {
+                    let upright = portraitAngle[d.uniqueID] ?? 90
+                    var turn = (Double(shot - upright).truncatingRemainder(dividingBy: 360) + 360)
+                        .truncatingRemainder(dividingBy: 360)
+                    if d.position == .front { turn = (360 - turn).truncatingRemainder(dividingBy: 360) }   // mirrored stream
+                    stack.videoTurn = (turn / 90).rounded() * 90
+                    stack.log.add(String(format: "live nd turn  shot %.0f  upright %.0f  turn %.0f", Double(shot), Double(upright), stack.videoTurn))
+                }
                 stack.log.add("live nd  slot \(fits ? "locked" : "NOT supported") 1/\(Int(1 / liveNDFrame))s")
                 setCustom(d, iso: plan.iso, duration: plan.duration) { [weak self] sync in
                     self?.videoQueue.async { self?.collector = (stack, sync, plan.frames, 0) }
