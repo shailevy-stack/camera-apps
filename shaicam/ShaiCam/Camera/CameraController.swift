@@ -738,7 +738,7 @@ final class CameraController: NSObject, ObservableObject {
     private func bridge(look: BaseLook, mode: RawMode, kind: String) -> InputProfile {
         let key = "\(look.rawValue)-\(mode.rawValue)-\(kind)"
         if let b = bridges[key] { return b }
-        let b = InputProfile(key: key)
+        let b = InputProfile(key: key, defaultName: "\(look.rawValue)-\(mode.rawValue)")
         bridges[key] = b
         return b
     }
@@ -748,16 +748,26 @@ final class CameraController: NSObject, ObservableObject {
     /// matchQueue. The bridge for a camera without RAW: its own if it has one (it can't learn without
     /// RAW, so normally not), else the main camera's (Apple renders every camera to the same colour
     /// target, and most shots, so most pairs, come from the main camera), else any other; the chosen RAW
-    /// format first, then the other one.
+    /// format first, then the other one. A match learned on this phone comes before the built-in default.
     private func bridgeFor(look: BaseLook, mode: RawMode, kind: String) -> InputProfile? {
         let other: RawMode = mode == .proRAW ? .bayer : .proRAW
-        for m in [mode, other] {
-            for k in [kind] + Self.bridgeKinds {
-                let b = bridge(look: look, mode: m, kind: k)
-                if b.lut != nil { return b }
+        for ownOnly in [true, false] {
+            for m in [mode, other] {
+                for k in [kind] + Self.bridgeKinds {
+                    let b = bridge(look: look, mode: m, kind: k)
+                    if b.lut != nil && (!ownOnly || b.shots > 0) { return b }
+                }
             }
         }
         return nil
+    }
+
+    /// Copies of every RAW match learned on this phone (for building the built-in default).
+    func exportBridge(_ done: @escaping ([URL]) -> Void) {
+        matchQueue.async {
+            let urls = InputProfile.exportFiles()
+            DispatchQueue.main.async { done(urls) }
+        }
     }
 
     /// matchQueue. Shown in the menu: the most-learned camera for this look and RAW format.
@@ -871,12 +881,13 @@ final class CameraController: NSObject, ObservableObject {
             var bridgeLUT: CubeLUT? = nil
             if noRaw {
                 save = .gradedOnly
-                var learnedShots = 0
+                var learnedShots = 0, builtIn = false
                 if look != .apple {
                     matchQueue.sync {
                         let b = bridgeFor(look: look, mode: mode, kind: kind)
                         bridgeLUT = b?.lut
                         learnedShots = b?.shots ?? 0
+                        builtIn = b?.usesDefault ?? false
                     }
                 }
                 let notice = "\(kind)-\(look.rawValue)"
@@ -885,6 +896,10 @@ final class CameraController: NSObject, ObservableObject {
                     let text: String
                     if look == .apple {
                         text = "No RAW on this camera: saved as HEIC with your look."
+                    } else if bridgeLUT != nil && learnedShots == 0 {
+                        text = "No RAW on this camera: Apple's photo, matched to your RAW develop (built-in match until this phone has learned its own), saved as HEIC."
+                    } else if bridgeLUT != nil && builtIn {
+                        text = "No RAW on this camera: Apple's photo, matched to your RAW develop (learned from \(learnedShots) shots, with the built-in match), saved as HEIC."
                     } else if bridgeLUT != nil {
                         text = "No RAW on this camera: Apple's photo, matched to your RAW develop (learned from \(learnedShots) shots), saved as HEIC."
                     } else {

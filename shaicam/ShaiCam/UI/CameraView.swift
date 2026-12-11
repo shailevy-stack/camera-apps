@@ -308,6 +308,7 @@ private struct TopBar: View {
     @Binding var showGrid: Bool
     @AppStorage(BatchEdits.pictureFormatKey) private var shareFormat = EditPipeline.Format.jpeg.rawValue
     @Binding var showLUTManager: Bool
+    @State private var exportItems: ShareItems?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -376,6 +377,10 @@ private struct TopBar: View {
                     Button("Reset preview match", role: .destructive) { camera.resetMatch() }
                 }
                 Section("RAW match for cameras without RAW · \(camera.bridgeShots) shots") {
+                    Button("Export RAW match") {
+                        camera.exportBridge { urls in if !urls.isEmpty { exportItems = ShareItems(urls: urls) } }
+                    }
+                    .disabled(camera.bridgeShots == 0)
                     Button("Reset RAW match", role: .destructive) { camera.resetBridge() }
                 }
             } label: {
@@ -389,6 +394,9 @@ private struct TopBar: View {
         .padding(.leading, 18)
         .padding(.trailing, 8)
         .frame(height: 44)
+        .sheet(item: $exportItems) { items in
+            ShareSheet(items: items.urls).ignoresSafeArea()
+        }
     }
 }
 

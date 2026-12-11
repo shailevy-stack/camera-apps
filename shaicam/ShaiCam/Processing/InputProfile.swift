@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import UIKit
 
 /// The bridge from Apple's processed photo to ShaiCam's own sensor-RAW develop.
 ///
@@ -20,31 +21,83 @@ import CoreImage
 ///
 /// What it can't give back: clipped highlights, and texture Apple's noise reduction and sharpening
 /// removed. It learns Apple's single-frame rendering ("speed" quality), which is how fallback shots are taken.
+///
+/// Built-in default: the app can ship pairs learned on Shai's phone (`RawMatchDefault-<look>-<RAW format>.bin`
+/// in the bundle, same format as the stored file). A phone that hasn't learned yet uses them, so a camera
+/// without RAW never gets the look straight on Apple's photo. As the phone learns, its own shots take the
+/// default's place one by one: from `blendShots` own shots on, the match is the phone's own.
 final class InputProfile {
     static let version = "v1"
     static let maxShots = 30
     static let quantiles = 33
     /// Pixels per stored shot (the 48 × 64 match sample, averaged 2 × 2).
     static let pairPixels = 24 * 32
+    /// Own shots after which the built-in default is no longer mixed in.
+    static let blendShots = 10
 
     let key: String
     private var pairs: [[Float]] = []      // per shot: pairPixels × (src r g b, dst r g b), sRGB-encoded
+    private let defaults: [[Float]]        // the built-in default's shots (may be empty)
     private var src: [Float] = []          // fitted model
     private var dst: [Float] = []
     private var matrix: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
     private(set) var lut: CubeLUT?
+    private var fitShots = 0               // shots the current fit is made from (own + default)
     private let url: URL
 
+    /// Shots learned on this phone.
     var shots: Int { pairs.count }
+    /// The built-in default is (partly) in use.
+    var usesDefault: Bool { !defaults.isEmpty && pairs.count < Self.blendShots }
 
-    init(key: String) {
-        self.key = key
+    static var directory: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("InputProfile", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        url = dir.appendingPathComponent("\(key)-\(Self.version).bin")
-        load()
+        return dir
+    }
+
+    /// `defaultName`: "<look>-<RAW format>", the built-in default to start from.
+    init(key: String, defaultName: String) {
+        self.key = key
+        url = Self.directory.appendingPathComponent("\(key)-\(Self.version).bin")
+        defaults = Bundle.main.url(forResource: "RawMatchDefault-\(defaultName)", withExtension: "bin")
+            .map(Self.readPairs) ?? []
+        pairs = Self.readPairs(url)
         refit()
+    }
+
+    /// Copies of every learned RAW match on this phone, plus a note on the phone, for building the default.
+    static func exportFiles() -> [URL] {
+        let fm = FileManager.default
+        let stamp = ISO8601DateFormatter().string(from: Date()).prefix(10)
+        let out = fm.temporaryDirectory.appendingPathComponent("ShaiCam RAW match \(stamp)", isDirectory: true)
+        try? fm.removeItem(at: out)
+        try? fm.createDirectory(at: out, withIntermediateDirectories: true)
+        var urls: [URL] = []
+        let files = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        var lines: [String] = []
+        for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "bin" {
+            let n = readPairs(file).count
+            guard n > 0 else { continue }
+            let dest = out.appendingPathComponent(file.lastPathComponent)
+            if (try? fm.copyItem(at: file, to: dest)) != nil {
+                urls.append(dest)
+                lines.append("\(file.lastPathComponent): \(n) shots")
+            }
+        }
+        var info = utsname()
+        uname(&info)
+        let model = withUnsafeBytes(of: &info.machine) { raw in
+            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        let note = (["ShaiCam RAW match export", "Phone: \(model)",
+                     "iOS: \(UIDevice.current.systemVersion)", ""] + lines).joined(separator: "\n")
+        let noteURL = out.appendingPathComponent("about.txt")
+        if (try? note.write(to: noteURL, atomically: true, encoding: .utf8)) != nil, !urls.isEmpty {
+            urls.insert(noteURL, at: 0)
+        }
+        return urls
     }
 
     /// `processed` and `developed`: match samples (RGBA Float32, sRGB-encoded, same size) of Apple's
@@ -73,14 +126,24 @@ final class InputProfile {
     }
 
     func reset() {
-        pairs = []
+        pairs = []    // back to the built-in default, if there is one
         try? FileManager.default.removeItem(at: url)
         refit()
     }
 
     // MARK: - Fit
 
+    /// This phone's shots, topped up with the built-in default's (spread across it) up to `blendShots`.
+    private var pool: [[Float]] {
+        let missing = min(Self.blendShots - pairs.count, defaults.count)
+        guard missing > 0 else { return pairs }
+        let picked = (0..<missing).map { defaults[$0 * defaults.count / missing] }
+        return pairs + picked
+    }
+
     private func refit() {
+        let pairs = pool
+        fitShots = pairs.count
         guard !pairs.isEmpty else { lut = nil; matrix = [1, 0, 0, 0, 1, 0, 0, 0, 1]; return }
         let n = pairs.count * Self.pairPixels
         // 1. Tone curves: quantiles of each channel, processed → developed.
@@ -153,7 +216,7 @@ final class InputProfile {
 
     private func makeLUT(size: Int = 33) -> CubeLUT {
         // Few shots → apply partially, so early guesses don't overshoot.
-        let strength = min(Float(shots) / 5, 1)
+        let strength = min(Float(fitShots) / 5, 1)
         var cube = [Float](repeating: 1, count: size * size * size * 4)
         let last = Float(size - 1)
         for b in 0..<size { for g in 0..<size { for r in 0..<size {
@@ -223,11 +286,11 @@ final class InputProfile {
         try? blob.write(to: url, options: .atomic)
     }
 
-    private func load() {
-        guard let blob = try? Data(contentsOf: url), blob.count >= 4 else { return }
+    private static func readPairs(_ url: URL) -> [[Float]] {
+        guard let blob = try? Data(contentsOf: url), blob.count >= 4 else { return [] }
         let floats = blob.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
         let count = Int(floats[0]), size = Self.pairPixels * 6
-        guard count > 0, floats.count == 1 + count * size else { return }
-        pairs = (0..<count).map { Array(floats[(1 + $0 * size)..<(1 + ($0 + 1) * size)]) }
+        guard count > 0, floats.count == 1 + count * size else { return [] }
+        return (0..<count).map { Array(floats[(1 + $0 * size)..<(1 + ($0 + 1) * size)]) }
     }
 }
