@@ -161,7 +161,7 @@ final class FrameStack {
     let log = Debug.Log()
 
     /// Multiple exposure. mode 0: a·wa + b·wb; 1: per-channel max; 2: per-channel min.
-    private static let multiMerge = CIColorKernel(source: """
+    static let multiMerge = CIColorKernel(source: """
         kernel vec4 errMultiMerge(__sample a, __sample b, float mode, float wa, float wb) {
             vec3 c;
             if (mode < 0.5) { c = a.rgb * wa + b.rgb * wb; }
@@ -175,6 +175,15 @@ final class FrameStack {
     private static let mean = CIColorKernel(source: """
         kernel vec4 errMean(__sample acc, __sample cur, float k) { return mix(acc, cur, 1.0 / k); }
         """)
+    /// The FREE multiple exposure this exposure belongs to (nil: a photo of its own).
+    var free: FreeMultiStack?
+
+    /// FREE multiple exposure: this finished exposure in linear light, before the look.
+    func linearExposure() -> CIImage? {
+        guard let a = acc else { return nil }
+        return matchedLiveND(CIImage(cvPixelBuffer: a, options: [.colorSpace: ErrorDeveloper.linear]))
+    }
+
     /// LIVE ND: the viewfinder's brightness just before the shot; the average is matched to it.
     var refMean: Double = 0
     /// The push the first frame really got (masters record it).
@@ -364,11 +373,16 @@ final class FrameStack {
             master = try? ErrorDeveloper.context.openEXRRepresentation(of: image, options: [:])
             log.add(String(format: "master EXR %.1f MB", Double(master?.count ?? 0) / 1_000_000))
         }
-        image = ErrorDeveloper.look(image, mode: mode, toned: plan.video)
+        log.add("final \(exposures > 1 ? exposuresDone : added) \(exposures > 1 ? "exposures" : "frames")")
+        return finalize(image, master: master, note: note)
+    }
+
+    /// The look, the JPG and its metadata (this exposure's EXIF), for a finished linear picture.
+    func finalize(_ linear: CIImage, master: Data?, note: String) -> Result {
+        var image = ErrorDeveloper.look(linear, mode: mode, toned: plan.video)
         log.add("look \(mode.rawValue)  final mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
         let thumb = ErrorDeveloper.makeThumbnail(image)
         let review = ErrorDeveloper.makeThumbnail(image, size: 1400)
-        log.add("final \(exposures > 1 ? exposuresDone : added) \(exposures > 1 ? "exposures" : "frames")  mean \(String(format: "%.5f", ErrorDeveloper.meanLuma(image)))")
         log.save(image: image)
 
         // Keep the first frame's EXIF (lens, the real ISO and shutter), pixels are already upright,
@@ -437,7 +451,7 @@ final class FrameStack {
         ErrorDeveloper.context.render(image, to: buffer, bounds: image.extent, colorSpace: ErrorDeveloper.linear)
     }
 
-    private static func makeBuffer(_ w: Int, _ h: Int) -> CVPixelBuffer? {
+    static func makeBuffer(_ w: Int, _ h: Int) -> CVPixelBuffer? {
         var pb: CVPixelBuffer?
         let attrs: [String: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -445,5 +459,123 @@ final class FrameStack {
         ]
         CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_64RGBAHalf, attrs as CFDictionary, &pb)
         return pb
+    }
+}
+
+// MARK: - FREE multiple exposure
+
+/// A multiple exposure taken at the user's own pace: each press is a whole errorcam exposure with its
+/// own settings (one frame, CONFETTI or LIVE ND — nothing held between presses). Each finished exposure
+/// is blended in linear light into a running picture; the first exposure's look and EXIF go on at the end.
+final class FreeMultiStack {
+    let count: Int
+    let blend: MultiBlend
+    /// Called once, on any queue, when the run is over and every exposure is in: keep or discard.
+    var onSettled: ((FreeMultiStack, Bool) -> Void)?
+
+    private let lock = NSLock()
+    private var pressedCount = 0
+    private var settledCount = 0
+    private var keep: Bool?
+    private var done = false
+
+    // developQueue only
+    private var outer: CVPixelBuffer?
+    private var spare: CVPixelBuffer?
+    private(set) var merged = 0
+    private var first: FrameStack?
+
+    init(count: Int, blend: MultiBlend) {
+        self.count = count
+        self.blend = blend
+    }
+
+    /// main: a press started the next exposure. Returns how many have been pressed.
+    func press() -> Int { lock.withLock { pressedCount += 1; return pressedCount } }
+
+    /// main: the run is over (last press, ✕ or leaving the app).
+    func end(keep: Bool) {
+        lock.withLock { if self.keep == nil { self.keep = keep } }
+        check()
+    }
+
+    /// An exposure of this run failed: it won't arrive.
+    func lost() {
+        lock.withLock { settledCount += 1 }
+        check()
+    }
+
+    /// developQueue: an exposure is finished; blend it in.
+    func add(_ stack: FrameStack) {
+        defer { lock.withLock { settledCount += 1 }; check() }
+        guard lock.withLock({ keep != false }), var image = stack.linearExposure() else { return }
+        if let o = outer {
+            // Another lens, or the phone turned: fill the first exposure's size, centred.
+            let w = CGFloat(CVPixelBufferGetWidth(o)), h = CGFloat(CVPixelBufferGetHeight(o))
+            let e = image.extent
+            let k = max(w / e.width, h / e.height)
+            if abs(k - 1) > 0.001 { image = image.transformed(by: CGAffineTransform(scaleX: k, y: k)) }
+            let f = image.extent
+            let x = (f.minX + (f.width - w) / 2).rounded(), y = (f.minY + (f.height - h) / 2).rounded()
+            image = image.cropped(to: CGRect(x: x, y: y, width: w, height: h))
+                .transformed(by: CGAffineTransform(translationX: -x, y: -y))
+        } else {
+            let e = image.extent
+            image = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            first = stack
+        }
+        let w = Int(image.extent.width.rounded()), h = Int(image.extent.height.rounded())
+        var out = image
+        if let o = outer, let k = FrameStack.multiMerge {
+            let n = Float(merged + 1)
+            let prev = CIImage(cvPixelBuffer: o, options: [.colorSpace: ErrorDeveloper.linear])
+            // Same blends as the timed multiple exposure: running mean, sum, max, min.
+            let args: [Any]
+            switch blend {
+            case .average: args = [prev, image, Float(0), (n - 1) / n, 1 / n]
+            case .add: args = [prev, image, Float(0), Float(1), Float(1)]
+            case .lighten: args = [prev, image, Float(1), Float(1), Float(1)]
+            case .darken: args = [prev, image, Float(2), Float(1), Float(1)]
+            }
+            guard let m = k.apply(extent: prev.extent, arguments: args) else { return }
+            out = m
+        }
+        if spare == nil || CVPixelBufferGetWidth(spare!) != w || CVPixelBufferGetHeight(spare!) != h {
+            spare = FrameStack.makeBuffer(w, h)
+        }
+        guard let buffer = spare else { return }
+        ErrorDeveloper.context.render(out, to: buffer, bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                                      colorSpace: ErrorDeveloper.linear)
+        spare = outer
+        outer = buffer
+        merged += 1
+        first?.log.add("free exposure \(merged) blended (\(blend.rawValue))")
+    }
+
+    /// developQueue: the finished JPG (nil when nothing arrived).
+    func finish() -> (result: FrameStack.Result, stack: FrameStack)? {
+        guard let o = outer, let first else { return nil }
+        let image = CIImage(cvPixelBuffer: o, options: [.colorSpace: ErrorDeveloper.linear])
+        var note = String(format: "errorcam multiple exposure FREE %d/%d %@ look %@", merged, count, blend.rawValue, first.mode.stock)
+        if merged == 1 { note = first.note }                     // one exposure kept: a plain photo
+        outer = nil
+        spare = nil
+        return (first.finalize(image, master: nil, note: note), first)
+    }
+
+    /// developQueue: drop everything.
+    func discard() {
+        outer = nil
+        spare = nil
+        first = nil
+    }
+
+    private func check() {
+        let decision: Bool? = lock.withLock {
+            guard !done, let keep, settledCount >= pressedCount else { return nil }
+            done = true
+            return keep
+        }
+        if let decision { onSettled?(self, decision) }
     }
 }

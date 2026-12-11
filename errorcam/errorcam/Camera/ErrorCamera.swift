@@ -37,12 +37,23 @@ final class ErrorCamera: NSObject, ObservableObject {
     @Published var multiCount: Int = max(1, min(5, UserDefaults.standard.integer(forKey: "multiCount"))) {
         didSet { UserDefaults.standard.set(multiCount, forKey: "multiCount") }
     }
+    /// Seconds between exposures, or `freeInterval`: one press per exposure, at the user's pace.
+    /// (A new key: the old interval list is gone, so everyone starts fresh.)
     @Published var multiInterval: Double = {
-        let v = UserDefaults.standard.double(forKey: "multiInterval")
-        return v > 0 ? v : 0.5
+        let v = UserDefaults.standard.double(forKey: "multiPace")
+        return ErrorCamera.multiIntervals.contains(v) ? v : 0.5
     }() {
-        didSet { UserDefaults.standard.set(multiInterval, forKey: "multiInterval") }
+        didSet { UserDefaults.standard.set(multiInterval, forKey: "multiPace") }
     }
+    static let freeInterval: Double = -1
+    static let multiIntervals: [Double] = [0.2, 0.5, 1.0, freeInterval]
+    var multiIsFree: Bool { multiInterval == Self.freeInterval }
+    /// FREE multiple exposure in progress: exposures taken so far (0 = no run) and how many it takes.
+    @Published private(set) var freeTaken = 0
+    @Published private(set) var freeCount = 0
+    /// main: the run being shot, and the run the counter shows.
+    private var freeRun: FreeMultiStack?
+    private var freeShown: ObjectIdentifier?
     @Published var multiBlend: MultiBlend = MultiBlend(rawValue: UserDefaults.standard.string(forKey: "multiBlend") ?? "") ?? .average {
         didSet { UserDefaults.standard.set(multiBlend.rawValue, forKey: "multiBlend") }
     }
@@ -139,6 +150,39 @@ final class ErrorCamera: NSObject, ObservableObject {
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         NotificationCenter.default.addObserver(self, selector: #selector(orientationChanged),
                                                name: UIDevice.orientationDidChangeNotification, object: nil)
+        // Leaving the app drops a FREE multiple exposure in progress (no moment to ask).
+        NotificationCenter.default.addObserver(self, selector: #selector(appLeft),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+    }
+
+    @objc private func appLeft() { stopFree(keep: false) }
+
+    /// main: stop the FREE run — keep blends the exposures taken so far, discard drops them.
+    func stopFree(keep: Bool) {
+        guard let run = freeRun else { return }
+        freeRun = nil
+        freeShown = nil
+        freeTaken = 0
+        freeCount = 0
+        run.end(keep: keep)
+    }
+
+    /// main: a new FREE run.
+    private func startFree() -> FreeMultiStack {
+        let run = FreeMultiStack(count: multiCount, blend: multiBlend)
+        run.onSettled = { [weak self] run, keep in
+            self?.developQueue.async { self?.settleFree(run, keep: keep) }
+        }
+        freeRun = run
+        return run
+    }
+
+    /// developQueue: every exposure of the run is in.
+    private func settleFree(_ run: FreeMultiStack, keep: Bool) {
+        guard keep else { run.discard(); return }
+        DispatchQueue.main.async { self.processingCount += 1; self.status = "SAVE" }
+        guard let out = run.finish() else { fail(CamError.developFailed); return }
+        save(out.result, stack: out.stack)
     }
 
     @objc private func orientationChanged() {
@@ -587,7 +631,9 @@ final class ErrorCamera: NSObject, ObservableObject {
         guard !exposing else { errorMessage = CamError.busy.localizedDescription; return }
         guard let plan, let sceneK else { errorMessage = "ERR still metering"; return }
         // Multiple exposure: each exposure is a whole errorcam exposure (one frame, CONFETTI or LIVE ND).
-        let multi = multiCount > 1
+        // FREE: one press per exposure, each with its own settings, blended when the run ends.
+        let free = multiCount > 1 && multiIsFree
+        let multi = multiCount > 1 && !free
         let k = sceneK * pow(2, ev)
         let stack = FrameStack(plan: plan, k: k, mode: mode, depth: depth, ev: ev)
         if multi {
@@ -601,9 +647,26 @@ final class ErrorCamera: NSObject, ObservableObject {
         stack.keepMaster = saveRaw
             && (!multi || FrameStack.multiKeepsMaster)
             && (!plan.stacked || FrameStack.stacksKeepMaster)
+            && !free
         if let id = currentLensID, !isFront, let lens = lenses.first(where: { $0.id == id }) {
             stack.crop = lens.zoom
             stack.focal = lens.focal
+        }
+        if free {
+            let run = freeRun ?? startFree()
+            stack.free = run
+            let n = run.press()
+            let id = ObjectIdentifier(run)
+            freeShown = id
+            freeTaken = n
+            freeCount = run.count
+            if n >= run.count {                                  // the last one: the run ends by itself
+                freeRun = nil
+                run.end(keep: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {   // N / N stays up a moment
+                    if self.freeShown == id { self.freeShown = nil; self.freeTaken = 0; self.freeCount = 0 }
+                }
+            }
         }
         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
         processingCount += 1
@@ -611,7 +674,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         status = Self.exposeStatus(exposure: 0, of: stack.exposures, frame: 0, of: plan.stacked ? plan.frames : 1)
 
         sessionQueue.async { [self] in
-            guard configured, let d = device else { endCapture(); fail(CamError.noCamera); return }
+            guard configured, let d = device else { stack.free?.lost(); endCapture(); fail(CamError.noCamera); return }
             capturing = true
             stack.log.add(String(format: "press  logK %@  bias %+.2f  device ISO %.0f  t %.6fs  offset %+.2f  livePush %+.2f  limits ISO %.0f-%.0f  t %.6f-%.3f",
                                  logK.map { String(format: "%.3f", $0) } ?? "nil", Double(d.exposureTargetBias), Double(d.iso), d.exposureDuration.seconds,
@@ -622,7 +685,7 @@ final class ErrorCamera: NSObject, ObservableObject {
                c.isVideoRotationAngleSupported(angle) {
                 c.videoRotationAngle = angle
             }
-            guard (try? d.lockForConfiguration()) != nil else { endCapture(); fail(CamError.noCamera); return }
+            guard (try? d.lockForConfiguration()) != nil else { stack.free?.lost(); endCapture(); fail(CamError.noCamera); return }
             // One roll: the colour stays the same across the exposures of a multiple.
             if multi, d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
             if plan.video {
@@ -671,7 +734,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         }
         guard let format = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
             AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
-        }) else { endCapture(); fail(CamError.rawUnavailable); return }
+        }) else { stack.free?.lost(); endCapture(); fail(CamError.rawUnavailable); return }
 
         let settings = AVCapturePhotoSettings(rawPixelFormatType: format)
         settings.photoQualityPrioritization = .speed
@@ -706,6 +769,7 @@ final class ErrorCamera: NSObject, ObservableObject {
                 self.sessionQueue.async {
                     self.inFlight[id] = nil
                     if let error {
+                        stack.free?.lost()
                         self.endCapture()
                         self.fail(error)
                         return
@@ -746,7 +810,20 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     /// developQueue: the last frame is in.
     private func finish(_ stack: FrameStack) {
-        let result = stack.finish()
+        if let run = stack.free {
+            // One exposure of a FREE multiple exposure: blended into the run, saved when it ends.
+            run.add(stack)
+            DispatchQueue.main.async {
+                self.processingCount = max(0, self.processingCount - 1)
+                if !self.exposing { self.status = nil }
+            }
+            return
+        }
+        save(stack.finish(), stack: stack)
+    }
+
+    /// developQueue: save a finished picture.
+    private func save(_ result: FrameStack.Result, stack: FrameStack) {
         DispatchQueue.main.async {
             if let t = result.thumbnail { self.lastThumbnail = t }
             if let r = result.review { self.reviewImage = r }

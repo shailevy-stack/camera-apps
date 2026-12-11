@@ -12,6 +12,8 @@ struct CameraView: View {
     @State private var markTick = 0
     /// The multiple-exposure panel takes the place of the controls.
     @State private var showMulti = false
+    /// [X] on a FREE multiple exposure: keep what's taken or discard.
+    @State private var askStopFree = false
 
     var body: some View {
         ZStack {
@@ -38,6 +40,11 @@ struct CameraView: View {
                             }
                     }
                     if camera.shutterBlink { Color.black }
+                    if camera.freeCount > 0 {
+                        FreeCounter(taken: camera.freeTaken, count: camera.freeCount, stop: { askStopFree = true })
+                            .frame(maxHeight: .infinity, alignment: .top)
+                            .padding(.top, 52)
+                    }
                     if let review = camera.reviewImage {
                         ZStack(alignment: .topLeading) {
                             Color.black
@@ -93,6 +100,13 @@ struct CameraView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .confirmationDialog("STOP MULTI?", isPresented: $askStopFree, titleVisibility: .visible) {
+            let n = camera.freeTaken
+            Button(n == 1 ? "KEEP THE EXPOSURE TAKEN" : "KEEP THE \(n) EXPOSURES TAKEN") { camera.stopFree(keep: true) }
+            Button("DISCARD", role: .destructive) { camera.stopFree(keep: false) }
+            Button("CONTINUE", role: .cancel) {}
+        }
+        .onChange(of: camera.freeCount) { _, n in if n == 0 { askStopFree = false } }
         .onChange(of: showLatest || showGallery) { _, away in
             if away {
                 Task {
@@ -498,6 +512,8 @@ private struct BottomBar: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Multiple exposure")
+            .disabled(camera.freeCount > 0)                         // not mid-run
+            .opacity(camera.freeCount > 0 ? 0.35 : 1)
             }
             .frame(width: 118, alignment: .leading)
 
@@ -535,7 +551,6 @@ private struct BottomBar: View {
 private struct MultiPanel: View {
     @EnvironmentObject private var camera: ErrorCamera
     let close: () -> Void
-    private static let intervals: [Double] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -558,7 +573,9 @@ private struct MultiPanel: View {
             Group {
                 HStack(spacing: 0) {
                     CapsLabel(text: "SEC").frame(width: 58, alignment: .leading)
-                    BoxedSegments(options: Self.intervals, selection: $camera.multiInterval) { String(format: "%.2g", $0) }
+                    BoxedSegments(options: ErrorCamera.multiIntervals, selection: $camera.multiInterval) {
+                        $0 == ErrorCamera.freeInterval ? "FREE" : String(format: "%.2g", $0)
+                    }
                 }
                 HStack(spacing: 0) {
                     CapsLabel(text: "BLEND").frame(width: 58, alignment: .leading)
@@ -600,5 +617,31 @@ private struct LensRow: View {
         }
         .padding(.horizontal, 4)
         .background(Color.black.opacity(0.6))
+    }
+}
+
+/// FREE multiple exposure: which exposure of N was just taken, and [X] to stop.
+private struct FreeCounter: View {
+    let taken: Int
+    let count: Int
+    let stop: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text("FREE \(taken)/\(count)")
+                .font(Mono.font(14, bold: true))
+                .foregroundStyle(Theme.bg)
+                .lineLimit(1).fixedSize()
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Theme.accent)
+            Button(action: stop) {
+                Text("[X]").font(Mono.font(14, bold: true)).foregroundStyle(Theme.text)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Color.black.opacity(0.7))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Stop multiple exposure")
+        }
     }
 }
