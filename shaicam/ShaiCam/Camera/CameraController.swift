@@ -711,11 +711,12 @@ final class CameraController: NSObject, ObservableObject {
     /// Load the match for the current base / RAW format / camera and put it on the live view.
     private func refreshMatch() {
         let look = baseLook
-        let key = matchKey(look: look, mode: rawMode, front: isFront)
+        let mode = rawMode
+        let key = matchKey(look: look, mode: mode, front: isFront)
         matchQueue.async { [self] in
             let m = matcher(for: key)
             publishMatch(m)
-            publishBridge(look: look)
+            publishBridge(look: look, mode: mode)
         }
     }
 
@@ -732,50 +733,68 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    /// matchQueue
-    private func bridge(look: BaseLook, kind: String) -> InputProfile {
-        let key = "\(look.rawValue)-\(kind)"
+    /// matchQueue. One RAW match per base look, RAW format and camera: it learns Apple's photo against
+    /// the RAW develop you actually shoot (sensor RAW or ProRAW).
+    private func bridge(look: BaseLook, mode: RawMode, kind: String) -> InputProfile {
+        let key = "\(look.rawValue)-\(mode.rawValue)-\(kind)"
         if let b = bridges[key] { return b }
         let b = InputProfile(key: key)
         bridges[key] = b
         return b
     }
 
+    private static let bridgeKinds = ["wide", "tele", "ultra", "front"]
+
     /// matchQueue. The bridge for a camera without RAW: its own if it has one (it can't learn without
     /// RAW, so normally not), else the main camera's (Apple renders every camera to the same colour
-    /// target, and most shots, so most pairs, come from the main camera), else any other.
-    private func bridgeFor(look: BaseLook, kind: String) -> InputProfile? {
-        for k in [kind, "wide", "tele", "ultra"] {
-            let b = bridge(look: look, kind: k)
-            if b.lut != nil { return b }
+    /// target, and most shots, so most pairs, come from the main camera), else any other; the chosen RAW
+    /// format first, then the other one.
+    private func bridgeFor(look: BaseLook, mode: RawMode, kind: String) -> InputProfile? {
+        let other: RawMode = mode == .proRAW ? .bayer : .proRAW
+        for m in [mode, other] {
+            for k in [kind] + Self.bridgeKinds {
+                let b = bridge(look: look, mode: m, kind: k)
+                if b.lut != nil { return b }
+            }
         }
         return nil
     }
 
-    /// matchQueue
-    private func publishBridge(look: BaseLook) {
-        let shots = look == .apple ? 0 : bridge(look: look, kind: "wide").shots
+    /// matchQueue. Shown in the menu: the most-learned camera for this look and RAW format.
+    private func publishBridge(look: BaseLook, mode: RawMode) {
+        var shots = 0
+        if look != .apple {
+            for k in Self.bridgeKinds { shots = max(shots, bridge(look: look, mode: mode, kind: k).shots) }
+        }
         DispatchQueue.main.async { self.bridgeShots = shots }
     }
 
     /// matchQueue
-    private func learnBridge(look: BaseLook, kind: String, processed: Data, developed: CIImage) {
-        guard let img = CIImage(data: processed, options: [.applyOrientationProperty: true]) else { return }
+    private func learnBridge(look: BaseLook, mode: RawMode, kind: String, processed: Data, developed: CIImage) {
+        guard let img = CIImage(data: processed, options: [.applyOrientationProperty: true]) else {
+            MatchDebug.log("input: processed photo unreadable"); return
+        }
         let pe = img.extent, de = developed.extent
         guard pe.width > 0, pe.height > 0, de.width > 0, de.height > 0 else { return }
         // Same frame and framing only: same orientation and shape.
         let pAspect = pe.width / pe.height, dAspect = de.width / de.height
-        guard abs(pAspect - dAspect) < 0.02 else { return }
+        guard abs(pAspect - dAspect) < 0.02 else {
+            MatchDebug.log("input: shapes differ \(pe.size) vs \(de.size)"); return
+        }
         guard let p = MatchSampler.sample(img), let d = MatchSampler.sample(developed), p.count == d.count else { return }
-        bridge(look: look, kind: kind).add(processed: p, developed: d)
-        if look == baseLookSnapshot { publishBridge(look: look) }
+        if !bridge(look: look, mode: mode, kind: kind).add(processed: p, developed: d) {
+            MatchDebug.log("input: pair unusable (too dark?)")
+        }
+        publishBridge(look: baseLookSnapshot, mode: rawModeSnapshot)
     }
 
     func resetBridge() {
-        let look = baseLook
+        let look = baseLook, mode = rawMode
         matchQueue.async { [self] in
-            for kind in ["wide", "ultra", "tele", "front"] { bridge(look: look, kind: kind).reset() }
-            publishBridge(look: look)
+            for m in [RawMode.proRAW, .bayer] {
+                for kind in Self.bridgeKinds { bridge(look: look, mode: m, kind: kind).reset() }
+            }
+            publishBridge(look: look, mode: mode)
         }
     }
 
@@ -855,7 +874,7 @@ final class CameraController: NSObject, ObservableObject {
                 var learnedShots = 0
                 if look != .apple {
                     matchQueue.sync {
-                        let b = bridgeFor(look: look, kind: kind)
+                        let b = bridgeFor(look: look, mode: mode, kind: kind)
                         bridgeLUT = b?.lut
                         learnedShots = b?.shots ?? 0
                     }
@@ -876,12 +895,13 @@ final class CameraController: NSObject, ObservableObject {
             } else {
                 noRawNoticeFor = nil
             }
-            // Calibration: on a camera with sensor RAW, now and then also take Apple's processed photo of
-            // the same frame, to learn the RAW match (every shot for the first 30, then every 10th).
+            // Calibration: on a camera with RAW (sensor RAW or ProRAW), now and then also take Apple's
+            // processed photo of the same frame, to learn the RAW match (every shot for the first 30,
+            // then every 10th).
             var learnMatch = false
-            if !noRaw, mode == .bayer, look != .apple, device?.position != .front, zoom <= 1.001 {
+            if !noRaw, look != .apple, device?.position != .front, zoom <= 1.001 {
                 var learned = 0
-                matchQueue.sync { learned = bridge(look: look, kind: kind).shots }
+                matchQueue.sync { learned = bridge(look: look, mode: mode, kind: kind).shots }
                 shotsSinceBridge += 1
                 if learned < InputProfile.maxShots || shotsSinceBridge >= 10 {
                     learnMatch = true
@@ -934,10 +954,11 @@ final class CameraController: NSObject, ObservableObject {
             let previewPortrait = videoQueue.sync { (lastFrame?.extent.height ?? 0) >= (lastFrame?.extent.width ?? 1) }
             var bridgeHook: ((Data, CIImage) -> Void)? = nil
             if learnMatch {
+                let learnMode = mode
                 bridgeHook = { [weak self] (processed: Data, developed: CIImage) in
                     guard let self else { return }
                     self.matchQueue.async {
-                        self.learnBridge(look: look, kind: kind, processed: processed, developed: developed)
+                        self.learnBridge(look: look, mode: learnMode, kind: kind, processed: processed, developed: developed)
                     }
                 }
             }
