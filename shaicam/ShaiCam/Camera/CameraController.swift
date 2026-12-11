@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMotion
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import UIKit
@@ -178,6 +179,12 @@ final class CameraController: NSObject, ObservableObject {
     /// Called (main thread) with a new photo's identifier and the look it was shot with, when a RAW was saved.
     var onRawSaved: ((String, EditRecipe, Data?) -> Void)?
     private var captureAngle: CGFloat = 90
+    /// The phone's tilt from the motion sensor: iOS doesn't reliably tell ShaiCam when it's held upside
+    /// down (the shot came out upright), so the shot's rotation checks gravity itself.
+    private let motion = CMMotionManager()
+    private let motionQueue = OperationQueue()
+    /// sessionQueue: held upside down (portrait, home bar on top), per the motion sensor.
+    private var heldUpsideDown = false
     private var pollTimer: Timer?
 
     /// Longest shutter the semi-auto loop will choose on its own (keeps the preview usable).
@@ -206,6 +213,7 @@ final class CameraController: NSObject, ObservableObject {
             await MainActor.run { self.errorMessage = "Camera access denied. Allow it in Settings › ShaiCam." }
             return
         }
+        startMotion()
         sessionQueue.async { [self] in
             if !configured { configureSession() }
             if !session.isRunning { session.startRunning() }
@@ -217,6 +225,7 @@ final class CameraController: NSObject, ObservableObject {
     func pause() {
         pollTimer?.invalidate()
         pollTimer = nil
+        motion.stopAccelerometerUpdates()
         sessionQueue.async { [self] in
             if session.isRunning { session.stopRunning() }
         }
@@ -689,6 +698,32 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// Gravity at 10 Hz. Lying flat (face up / down) keeps the last reading.
+    private func startMotion() {
+        guard motion.isAccelerometerAvailable, !motion.isAccelerometerActive else { return }
+        motion.accelerometerUpdateInterval = 0.1
+        motion.startAccelerometerUpdates(to: motionQueue) { [weak self] data, _ in
+            guard let self, let g = data?.acceleration, abs(g.z) < 0.8 else { return }
+            // Upright portrait: gravity along −y. Upside down: along +y.
+            let upsideDown = g.y > 0.5 && abs(g.y) > abs(g.x)
+            self.sessionQueue.async { if self.heldUpsideDown != upsideDown { self.heldUpsideDown = upsideDown } }
+        }
+    }
+
+    /// sessionQueue: the rotation for this shot. iOS's horizon-level angle covers upright and the two
+    /// landscapes; upside down is taken from the motion sensor: this camera's upright angle + 180°.
+    private func shotRotation(fallback: CGFloat) -> CGFloat {
+        let fromIOS = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? fallback
+        var angle = fromIOS
+        if heldUpsideDown {
+            let upright = device.flatMap { portraitAngle[$0.uniqueID] } ?? 90
+            angle = (upright + 180).truncatingRemainder(dividingBy: 360)
+        }
+        MatchDebug.log(String(format: "rotation  iOS %.0f  upside down %@  used %.0f", Double(fromIOS),
+                              heldUpsideDown ? "yes" : "no", Double(angle)))
+        return angle
+    }
+
     @objc private func orientationChanged() {
         let o = UIDevice.current.orientation
         if o.isPortrait || o.isLandscape {
@@ -885,7 +920,7 @@ final class CameraController: NSObject, ObservableObject {
         sessionQueue.async { [self] in
             guard configured else { captureFinished(id: nil, result: .failure(CamError.noCamera)); return }
             // The coordinator knows how each camera is mounted; fall back to the device orientation.
-            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            let shotAngle = shotRotation(fallback: angle)
             if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
                 c.videoRotationAngle = shotAngle
             }
@@ -1050,7 +1085,7 @@ final class CameraController: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.processingCount = max(0, self.processingCount - 1) }
                 return
             }
-            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            let shotAngle = shotRotation(fallback: angle)
             if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
                 c.videoRotationAngle = shotAngle
             }
@@ -1111,7 +1146,7 @@ final class CameraController: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.errorMessage = CamError.noCamera.localizedDescription }
                 return
             }
-            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            let shotAngle = shotRotation(fallback: angle)
             if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
                 c.videoRotationAngle = shotAngle
             }
