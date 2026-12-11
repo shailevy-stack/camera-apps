@@ -24,6 +24,7 @@ jobs:
     with:
       folder: shaicam
       project: ShaiCam
+      bundle: ws.shai.cam
       upload: ${{ github.event_name == 'push' || inputs.upload }}
       runner: ${{ inputs.runner || 'xcode-27' }}
     secrets: inherit

@@ -8,6 +8,7 @@ on:
     inputs:
       folder:  { required: true, type: string }   # shaicam / errorcam
       project: { required: true, type: string }   # ShaiCam / errorcam (project.yml name)
+      bundle:  { required: true, type: string }   # ws.shai.cam / ws.shai.errorcam
       upload:  { required: false, type: boolean, default: true }
       runner:  { required: false, type: string, default: xcode-27 }   # cloud Mac image (xcode-27 = Xcode 27, iOS 27 SDK)
     secrets:
@@ -19,6 +20,8 @@ jobs:
   testflight:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
+    outputs:
+      build: ${{ steps.archive.outputs.build }}
     defaults:
       run:
         working-directory: ${{ inputs.folder }}
@@ -78,6 +81,7 @@ jobs:
         run: xcodegen generate
 
       - name: Archive
+        id: archive
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -85,6 +89,7 @@ jobs:
         run: |
           BUILD=$(TZ=Europe/Berlin date +%Y%m%d%H%M)
           echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           set +e
           xcodebuild -project "${{ inputs.project }}.xcodeproj" -scheme "${{ inputs.project }}" \
             -configuration Release -destination "generic/platform=iOS" -archivePath "$ARCHIVE" \
@@ -147,3 +152,27 @@ jobs:
       - name: Remove key
         if: always()
         run: rm -f "$KEY_PATH"
+
+  # After the upload: wait for Apple's processing (on cheap Linux minutes), then hand the build to the
+  # external group "Testers" (public link) and submit it to Beta App Review if it needs one.
+  testers:
+    needs: testflight
+    if: ${{ inputs.upload }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet pyjwt cryptography
+      - name: Distribute to Testers
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          BUNDLE_ID: ${{ inputs.bundle }}
+          BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
+          WHATS_NEW: ${{ github.event.head_commit.message }}
+        run: |
+          export KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$KEY_PATH"
+          trap 'rm -f "$KEY_PATH"' EXIT
+          python3 .github/scripts/distribute_build.py
