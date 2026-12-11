@@ -52,19 +52,6 @@ struct DevelopOptions {
     /// Cameras without RAW: the learned bridge from Apple's processed photo to the sensor-RAW develop
     /// (InputProfile), applied before the look. nil = the look goes straight onto Apple's photo.
     var bridge: CubeLUT? = nil
-    /// Back cameras: how the photo turns upright, from the rotation set at the shot. Overrides the
-    /// DNG's own orientation tag (an upside-down shot came out upright: the tag can't be trusted).
-    var orientation: CGImagePropertyOrientation? = nil
-
-    /// The EXIF orientation for a horizon-level capture angle (0 / 90 / 180 / 270, back cameras).
-    static func orientation(forCaptureAngle a: CGFloat) -> CGImagePropertyOrientation {
-        switch (Int(a.rounded()) % 360 + 360) % 360 {
-        case 0: .up
-        case 180: .down
-        case 270: .left
-        default: .right
-        }
-    }
 }
 
 enum RawDeveloper {
@@ -141,8 +128,6 @@ enum RawDeveloper {
     static func develop(dng: Data, metadata: [String: Any], options: DevelopOptions,
                         thumbnailOnly: Bool) -> Output? {
         guard let raw = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image") else { return nil }
-        let fileOrientation = raw.orientation
-        if let o = options.orientation { raw.orientation = o }
         let shot = EditPipeline.AsShot(temperature: raw.neutralTemperature, tint: raw.neutralTint)
         EditPipeline.configure(raw, options.recipe, asShot: shot)   // EDR headroom + the look's WB, if any
 
@@ -164,9 +149,6 @@ enum RawDeveloper {
         }
 
         guard let developed = raw.outputImage else { return nil }   // already upright
-        MatchDebug.log(String(format: "develop  DNG orientation %d  used %d  out %.0fx%.0f",
-                              Int(fileOrientation.rawValue), Int(raw.orientation.rawValue),
-                              developed.extent.width, developed.extent.height))
         let cropped = crop(developed, by: c)
         // Plain develop (for calibrating the viewfinder), and the photo with the look applied.
         var base = rollOffHighlights(cropped)

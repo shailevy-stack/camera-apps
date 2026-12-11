@@ -155,10 +155,7 @@ extension RawDeveloper {
         let raws = dngs.compactMap { CIRAWFilter(imageData: $0, identifierHint: "com.adobe.raw-image") }
         guard raws.count >= 2, let first = raws.first else { return nil }
         let shot = EditPipeline.AsShot(temperature: first.neutralTemperature, tint: first.neutralTint)
-        for raw in raws {
-            if let o = options.orientation { raw.orientation = o }
-            EditPipeline.configure(raw, options.recipe, asShot: shot)
-        }
+        for raw in raws { EditPipeline.configure(raw, options.recipe, asShot: shot) }
 
         let c = max(options.crop, 1)
         let native = first.nativeSize
@@ -347,7 +344,6 @@ extension RawDeveloper {
         for f in frames {
             guard let raw = CIRAWFilter(imageData: f.dng, identifierHint: "com.adobe.raw-image") else { continue }
             let o = f.options
-            if let orientation = o.orientation { raw.orientation = orientation }
             EditPipeline.configure(raw, o.recipe,
                                    asShot: EditPipeline.AsShot(temperature: raw.neutralTemperature, tint: raw.neutralTint))
             let c = max(o.crop, 1)
