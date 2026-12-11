@@ -681,9 +681,12 @@ final class ErrorCamera: NSObject, ObservableObject {
                                  Double(d.exposureTargetOffset), videoQueue.sync { livePush },
                                  sensor.minISO, sensor.maxISO, sensor.minDuration, sensor.maxDuration))
             if let c = photoOutput.connection(with: .video),
-               let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture,
-               c.isVideoRotationAngleSupported(angle) {
-                c.videoRotationAngle = angle
+               var angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture {
+                // Held upside down, the photo stays upside down — true to how it was shot (Shai,
+                // 2026-12-11). Sideways turns as iOS reports them.
+                let upright = portraitAngle[d.uniqueID] ?? 90
+                if (Int((angle - upright).rounded()) % 360 + 360) % 360 == 180 { angle = upright }
+                if c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
             }
             guard (try? d.lockForConfiguration()) != nil else { stack.free?.lost(); endCapture(); fail(CamError.noCamera); return }
             // One roll: the colour stays the same across the exposures of a multiple.
