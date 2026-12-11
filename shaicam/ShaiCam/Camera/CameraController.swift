@@ -689,6 +689,16 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// sessionQueue: the rotation for this shot. Upright and the two sideways turns as iOS reports them;
+    /// held upside down, the photo stays upside down — true to how it was shot, not corrected
+    /// (Shai, 2026-12-11), like errorcam.
+    private func shotRotation(fallback: CGFloat) -> CGFloat {
+        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? fallback
+        let upright = device.flatMap { portraitAngle[$0.uniqueID] } ?? 90
+        let turn = (Int((angle - upright).rounded()) % 360 + 360) % 360
+        return turn == 180 ? upright : angle
+    }
+
     @objc private func orientationChanged() {
         let o = UIDevice.current.orientation
         if o.isPortrait || o.isLandscape {
@@ -885,7 +895,7 @@ final class CameraController: NSObject, ObservableObject {
         sessionQueue.async { [self] in
             guard configured else { captureFinished(id: nil, result: .failure(CamError.noCamera)); return }
             // The coordinator knows how each camera is mounted; fall back to the device orientation.
-            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            let shotAngle = shotRotation(fallback: angle)
             if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
                 c.videoRotationAngle = shotAngle
             }
@@ -1050,7 +1060,7 @@ final class CameraController: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.processingCount = max(0, self.processingCount - 1) }
                 return
             }
-            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            let shotAngle = shotRotation(fallback: angle)
             if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
                 c.videoRotationAngle = shotAngle
             }
@@ -1111,7 +1121,7 @@ final class CameraController: NSObject, ObservableObject {
                 DispatchQueue.main.async { self.errorMessage = CamError.noCamera.localizedDescription }
                 return
             }
-            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            let shotAngle = shotRotation(fallback: angle)
             if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
                 c.videoRotationAngle = shotAngle
             }

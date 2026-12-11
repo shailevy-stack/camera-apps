@@ -706,7 +706,9 @@ final class ErrorCamera: NSObject, ObservableObject {
                     var turn = (Double(shot - upright).truncatingRemainder(dividingBy: 360) + 360)
                         .truncatingRemainder(dividingBy: 360)
                     if d.position == .front { turn = (360 - turn).truncatingRemainder(dividingBy: 360) }   // mirrored stream
-                    stack.videoTurn = (turn / 90).rounded() * 90
+                    turn = ((turn / 90).rounded() * 90).truncatingRemainder(dividingBy: 360)
+                    // Upside down stays upside down, like errorcam's photos: true to how it was shot.
+                    stack.videoTurn = turn == 180 ? 0 : turn
                     stack.log.add(String(format: "live nd turn  shot %.0f  upright %.0f  turn %.0f", Double(shot), Double(upright), stack.videoTurn))
                 }
                 stack.log.add("live nd  slot \(fits ? "locked" : "NOT supported") 1/\(Int(1 / liveNDFrame))s")
