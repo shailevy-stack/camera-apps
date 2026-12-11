@@ -224,3 +224,176 @@ extension RawDeveloper {
         }
         """)
 }
+
+// MARK: - FREE multiple exposure
+
+/// A multiple exposure taken at the user's own pace: one shutter press per frame. Nothing is held
+/// between frames — each keeps its own exposure, white balance and settings of its moment.
+/// The run ends by itself after the last frame, or early with `end(keep:)` (✕, or leaving the app).
+final class FreeMultiRun: NSObject, AVCapturePhotoCaptureDelegate {
+    struct Frame { let dng: Data; let meta: [String: Any]; let options: DevelopOptions }
+
+    let count: Int
+    let blend: MultiBlend
+    private let developQueue: DispatchQueue
+    private let willCapture: () -> Void
+
+    private let lock = NSLock()
+    /// sessionQueue: frames asked for so far.
+    private(set) var requested = 0
+    private var slotByID: [Int64: (index: Int, options: DevelopOptions)] = [:]
+    private var frames: [Int: Frame] = [:]
+    private var pending = 0
+    private var firstError: Error?
+    private var keep: Bool?
+    private var done = false
+    private var finished: ((Result<UIImage?, Error>) -> Void)?
+
+    init(count: Int, blend: MultiBlend, developQueue: DispatchQueue, willCapture: @escaping () -> Void) {
+        self.count = count
+        self.blend = blend
+        self.developQueue = developQueue
+        self.willCapture = willCapture
+    }
+
+    /// sessionQueue: take the next frame.
+    func shoot(_ settings: AVCapturePhotoSettings, options: DevelopOptions, output: AVCapturePhotoOutput) {
+        let index = requested
+        requested += 1
+        lock.withLock {
+            slotByID[settings.uniqueID] = (index, options)
+            pending += 1
+        }
+        output.capturePhoto(with: settings, delegate: self)
+    }
+
+    /// Stop the run: keep merges what's been taken (once the frames in flight are in), discard drops it.
+    func end(keep: Bool, finished: @escaping (Result<UIImage?, Error>) -> Void) {
+        lock.withLock {
+            self.keep = keep
+            self.finished = finished
+        }
+        checkEnd()
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        willCapture()
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        guard error == nil, photo.isRawPhoto, let data = photo.fileDataRepresentation() else {
+            if let error { lock.withLock { if firstError == nil { firstError = error } } }
+            return
+        }
+        lock.withLock {
+            guard let slot = slotByID[photo.resolvedSettings.uniqueID] else { return }
+            frames[slot.index] = Frame(dng: data, meta: photo.metadata, options: slot.options)
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+                     error: Error?) {
+        lock.withLock {
+            if let error, firstError == nil { firstError = error }
+            pending -= 1
+        }
+        checkEnd()
+    }
+
+    private func checkEnd() {
+        let state: (keep: Bool, finished: (Result<UIImage?, Error>) -> Void, list: [Frame], error: Error?)? = lock.withLock {
+            guard !done, pending == 0, let keep, let finished else { return nil }
+            done = true
+            let list = frames.keys.sorted().compactMap { frames[$0] }
+            frames = [:]
+            return (keep, finished, list, firstError)
+        }
+        guard let state else { return }
+        guard state.keep else { state.finished(.success(nil)); return }
+        guard !state.list.isEmpty else { state.finished(.failure(state.error ?? CamError.developFailed)); return }
+        let blend = self.blend, wanted = self.count, list = state.list, finished = state.finished
+        developQueue.async {
+            var note = "ShaiCam multiple exposure · FREE · \(list.count) × · " + blend.rawValue
+            if list.count < wanted { note += " · stopped after \(list.count) of \(wanted)" }
+            MatchDebug.log("multi " + note)
+            guard let out = RawDeveloper.developFree(list, blend: blend, note: note), let heic = out.heic else {
+                finished(.failure(CamError.developFailed))
+                return
+            }
+            Task {
+                do {
+                    try await PhotoSaver.save(dng: nil, graded: heic, mode: .gradedOnly)
+                    finished(.success(out.thumbnail))
+                } catch {
+                    finished(.failure(error))
+                }
+            }
+        }
+    }
+}
+
+extension RawDeveloper {
+    /// FREE multiple exposure: every frame developed with its own settings (white balance, exposure
+    /// anchor, crop, mirror), scaled to the first frame's size, merged in linear light; the look of
+    /// the first frame goes on once. A single frame comes out as a plain photo.
+    static func developFree(_ frames: [FreeMultiRun.Frame], blend: MultiBlend, note: String) -> Output? {
+        guard let firstFrame = frames.first else { return nil }
+        var images: [CIImage] = []
+        var size: CGSize?
+        var firstRaw: CIRAWFilter?
+        for f in frames {
+            guard let raw = CIRAWFilter(imageData: f.dng, identifierHint: "com.adobe.raw-image") else { continue }
+            let o = f.options
+            EditPipeline.configure(raw, o.recipe,
+                                   asShot: EditPipeline.AsShot(temperature: raw.neutralTemperature, tint: raw.neutralTint))
+            let c = max(o.crop, 1)
+            let native = raw.nativeSize
+            var ev: Float = 0
+            if let target = o.targetMidtone, target > 0.02 {
+                ev = anchorFirstFrame(raw, target: target, crop: c, native: native)
+            }
+            let croppedMP = Double(native.width * native.height) / 1_000_000 / Double(c * c)
+            let mp = firstFrame.options.heicMegapixels
+            raw.exposure = ev
+            raw.scaleFactor = croppedMP > mp * 1.05 ? Float(sqrt(mp / croppedMP)) : 1
+            guard let out = raw.outputImage else { continue }
+            var img = toOrigin(centreCrop(out, by: c))
+            if o.mirror {
+                img = img.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -img.extent.width, y: 0))
+                img = toOrigin(img)
+            }
+            if let s = size {
+                // Another lens or framing: fill the first frame's size, centred.
+                let k = max(s.width / img.extent.width, s.height / img.extent.height)
+                if abs(k - 1) > 0.001 { img = toOrigin(img.transformed(by: CGAffineTransform(scaleX: k, y: k))) }
+                let x = ((img.extent.width - s.width) / 2).rounded(), y = ((img.extent.height - s.height) / 2).rounded()
+                img = toOrigin(img.cropped(to: CGRect(x: x, y: y, width: s.width, height: s.height)))
+            } else {
+                size = img.extent.size
+                firstRaw = raw
+            }
+            images.append(img)
+        }
+        guard let first = firstRaw, let merged = merge(images, blend: blend) else { return nil }
+
+        var options = firstFrame.options
+        options.mirror = false                                   // already mirrored per frame
+        var look = options.recipe
+        if options.recoverHighlights { look.baseHighlights = recoveryHighlights }
+        var noise = EditPipeline.noiseContext(first, iso: EditPipeline.NoiseContext.iso(from: firstFrame.meta))
+        if blend == .average { noise.iso /= Double(images.count) }
+        let image = EditPipeline.process(merged, look, applier: options.grade.map { LUTApplier(grade: $0) }, noise: noise)
+
+        var meta = firstFrame.meta
+        var tiff = meta[kCGImagePropertyTIFFDictionary as String] as? [String: Any] ?? [:]
+        tiff[kCGImagePropertyTIFFImageDescription as String] = note
+        meta[kCGImagePropertyTIFFDictionary as String] = tiff
+        return finishMulti(image, base: merged, metadata: meta, options: options)
+    }
+
+    private static func toOrigin(_ image: CIImage) -> CIImage {
+        let e = image.extent
+        guard e.minX != 0 || e.minY != 0 else { return image }
+        return image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+    }
+}

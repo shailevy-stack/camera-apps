@@ -62,12 +62,22 @@ final class CameraController: NSObject, ObservableObject {
     @Published var multiCount: Int = max(1, min(5, UserDefaults.standard.integer(forKey: "multiCount"))) {
         didSet { UserDefaults.standard.set(multiCount, forKey: "multiCount") }
     }
+    /// Seconds between frames, or `freeInterval`: one shutter press per frame, at the user's pace.
+    /// (A new key: the old interval list is gone, so everyone starts fresh.)
     @Published var multiInterval: Double = {
-        let v = UserDefaults.standard.double(forKey: "multiInterval")
-        return v > 0 ? v : 0.3
+        let v = UserDefaults.standard.double(forKey: "multiPace")
+        return CameraController.multiIntervals.contains(v) ? v : 0.5
     }() {
-        didSet { UserDefaults.standard.set(multiInterval, forKey: "multiInterval") }
+        didSet { UserDefaults.standard.set(multiInterval, forKey: "multiPace") }
     }
+    static let freeInterval: Double = -1
+    static let multiIntervals: [Double] = [0.2, 0.5, 1.0, freeInterval]
+    var multiIsFree: Bool { multiInterval == Self.freeInterval }
+    /// FREE multiple exposure in progress: frames taken so far (0 = no run) and how many it takes.
+    @Published private(set) var freeTaken = 0
+    @Published private(set) var freeCount = 0
+    /// main: the run the counter shows.
+    private var freeShown: ObjectIdentifier?
     @Published var multiBlend: MultiBlend = MultiBlend(rawValue: UserDefaults.standard.string(forKey: "multiBlend") ?? "") ?? .average {
         didSet { UserDefaults.standard.set(multiBlend.rawValue, forKey: "multiBlend") }
     }
@@ -148,6 +158,8 @@ final class CameraController: NSObject, ObservableObject {
     private var noRawNoticeFor: String?
     /// sessionQueue: the multiple exposure being shot (one at a time), and the auto-exposure hold during it.
     private var multiInFlight: MultiExposureCollector?
+    /// sessionQueue: the FREE multiple exposure being shot.
+    private var freeRun: FreeMultiRun?
     private var bursting = false
 
     /// main: crop factor of the selected lens (2 for 48 mm).
@@ -177,7 +189,12 @@ final class CameraController: NSObject, ObservableObject {
                                                name: UIDevice.orientationDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(subjectAreaChanged),
                                                name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
+        // Leaving the app drops a FREE multiple exposure in progress (no moment to ask).
+        NotificationCenter.default.addObserver(self, selector: #selector(appLeft),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
+
+    @objc private func appLeft() { stopFree(keep: false) }
 
     // MARK: - Start
 
@@ -851,7 +868,10 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Capture
 
     func capture() {
-        if multiCount > 1 { captureMulti(); return }
+        if multiCount > 1 {
+            if multiIsFree { captureFree() } else { captureMulti() }
+            return
+        }
         let chosenMode = rawMode, chosenSave = saveMode, chosenLook = baseLook, grade = grade, angle = captureAngle
         let recipe = self.look
         let zoom = currentZoom
@@ -1071,6 +1091,77 @@ final class CameraController: NSObject, ObservableObject {
                     photoOutput.capturePhoto(with: s, delegate: collector)
                 }
             }
+        }
+    }
+
+    /// FREE multiple exposure: each press takes the next frame, with whatever exposure and settings
+    /// are on at that moment (nothing held). After the last frame the run is merged and saved.
+    func captureFree() {
+        let chosenMode = rawMode, look = baseLook, grade = grade, angle = captureAngle
+        let recipe = self.look
+        let zoom = currentZoom, heic = heicSize
+        let count = multiCount, blend = multiBlend
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+        sessionQueue.async { [self] in
+            guard configured, let d = device else {
+                DispatchQueue.main.async { self.errorMessage = CamError.noCamera.localizedDescription }
+                return
+            }
+            let shotAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+            if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(shotAngle) {
+                c.videoRotationAngle = shotAngle
+            }
+            let formats = photoOutput.availableRawPhotoPixelFormatTypes
+            let proFormat = formats.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) })
+            let bayerFormat = formats.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
+            let mode: RawMode = (chosenMode == .proRAW && proFormat != nil) ? .proRAW : .bayer
+            guard let format = mode == .proRAW ? proFormat : bayerFormat else {
+                DispatchQueue.main.async { self.errorMessage = CamError.rawUnavailable.localizedDescription }
+                return
+            }
+            let run: FreeMultiRun
+            if let r = freeRun { run = r } else {
+                run = FreeMultiRun(count: count, blend: blend, developQueue: developQueue,
+                                   willCapture: { [weak self] in self?.blink() })
+                freeRun = run
+            }
+            let liveSample: [Float]? = videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
+            var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
+                                         crop: zoom, mirror: d.position == .front)
+            options.recipe = recipe
+            options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
+            options.recoverHighlights = true
+            let s = AVCapturePhotoSettings(rawPixelFormatType: format)
+            if (heic != .mp12 || zoom > 1) && mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
+            s.photoQualityPrioritization = .speed
+            run.shoot(s, options: options, output: photoOutput)
+            let taken = run.requested, total = run.count, id = ObjectIdentifier(run)
+            DispatchQueue.main.async { self.freeShown = id; self.freeTaken = taken; self.freeCount = total }
+            if taken >= total {
+                // Let the counter show N / N for a moment before it goes.
+                endFree(keep: true, resetAfter: 0.8)
+            }
+        }
+    }
+
+    /// Stop the FREE run: keep merges the frames taken so far, discard drops them.
+    func stopFree(keep: Bool) {
+        sessionQueue.async { self.endFree(keep: keep, resetAfter: 0) }
+    }
+
+    /// sessionQueue.
+    private func endFree(keep: Bool, resetAfter delay: Double) {
+        guard let run = freeRun else { return }
+        freeRun = nil
+        let id = ObjectIdentifier(run)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            // Only if the counter still shows this run (a new one may have started meanwhile).
+            if self.freeShown == id { self.freeShown = nil; self.freeTaken = 0; self.freeCount = 0 }
+        }
+        if keep { DispatchQueue.main.async { self.processingCount += 1 } }
+        run.end(keep: keep) { [weak self] result in
+            if keep { self?.captureFinished(id: nil, result: result) }
         }
     }
 

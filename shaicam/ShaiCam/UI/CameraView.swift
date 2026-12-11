@@ -15,6 +15,8 @@ struct CameraView: View {
     @State private var showLatest = false
     /// The multiple-exposure panel has the lower screen.
     @State private var showMulti = false
+    /// ✕ on a FREE multiple exposure: keep what's taken or discard.
+    @State private var askStopFree = false
     @State private var focusMark: CGPoint?
     @State private var evDragStart: Float?
     @State private var markTick = 0
@@ -61,6 +63,11 @@ struct CameraView: View {
                     }
                     if camera.shutterBlink { Color.black }
                     if showMulti { closeCatcher }               // a tap anywhere else closes MULTI
+                    if camera.freeCount > 0 {
+                        FreeCounter(taken: camera.freeTaken, count: camera.freeCount, stop: { askStopFree = true })
+                            .frame(maxHeight: .infinity, alignment: .top)
+                            .padding(.top, 10)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
@@ -135,6 +142,13 @@ struct CameraView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .confirmationDialog("Stop the multiple exposure?", isPresented: $askStopFree, titleVisibility: .visible) {
+            let n = camera.freeTaken
+            Button(n == 1 ? "Keep the shot taken" : "Keep the \(n) shots taken") { camera.stopFree(keep: true) }
+            Button("Discard", role: .destructive) { camera.stopFree(keep: false) }
+            Button("Continue shooting", role: .cancel) {}
+        }
+        .onChange(of: camera.freeCount) { _, n in if n == 0 { askStopFree = false } }
         .animation(.easeOut(duration: 0.15), value: activeParam)
         .animation(.easeOut(duration: 0.15), value: showStrip)
         .animation(.easeInOut(duration: 0.28), value: showMulti)
@@ -702,6 +716,8 @@ private struct BottomBar: View {
                     .frame(width: 44, height: 48)
                 }
                 .accessibilityLabel("Multiple exposure")
+                .disabled(camera.freeCount > 0)                 // not mid-run
+                .opacity(camera.freeCount > 0 ? 0.35 : 1)
 
                 Button { showStrip.toggle() } label: {
                     // Same two fixed lines as MULTI, so the labels line up even when the name shrinks to fit.
@@ -731,7 +747,6 @@ private struct BottomBar: View {
 private struct MultiPanel: View {
     @EnvironmentObject private var camera: CameraController
     let close: () -> Void
-    private static let intervals: [Double] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0]
 
     var body: some View {
         // Fits the lower screen (~156 pt): header + three rows of 30 pt chips.
@@ -762,12 +777,13 @@ private struct MultiPanel: View {
             }
 
             HStack(spacing: 6) {
-                ForEach(Self.intervals, id: \.self) { v in
-                    chip(String(format: "%.2g", v), selected: abs(camera.multiInterval - v) < 0.001) {
+                ForEach(CameraController.multiIntervals, id: \.self) { v in
+                    let free = v == CameraController.freeInterval
+                    chip(free ? "FREE" : String(format: "%.2g", v), selected: camera.multiInterval == v) {
                         camera.multiInterval = v
                     }
+                    if !free && v == 1.0 { CapsLabel(text: "SEC") }
                 }
-                CapsLabel(text: "SEC")
             }
             .opacity(camera.multiCount > 1 ? 1 : 0.35)
             .disabled(camera.multiCount == 1)
@@ -800,5 +816,30 @@ private struct MultiPanel: View {
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(selected ? Color.clear : Theme.border))
         }
         .buttonStyle(BareButtonStyle())
+    }
+}
+
+/// FREE multiple exposure: which frame of N was just taken, and ✕ to stop.
+private struct FreeCounter: View {
+    let taken: Int
+    let count: Int
+    let stop: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Text("FREE  \(taken) / \(count)")
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Theme.accent)
+                .lineLimit(1).fixedSize()
+                .padding(.leading, 12)
+            Button(action: stop) {
+                Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .frame(width: 36, height: 32)
+            }
+            .buttonStyle(BareButtonStyle())
+            .accessibilityLabel("Stop multiple exposure")
+        }
+        .background(Color.black.opacity(0.62), in: Capsule())
     }
 }
