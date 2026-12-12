@@ -1,6 +1,7 @@
 import AVFoundation
 import UIKit
 import CoreImage
+import ImageIO
 
 /// Handles one shot: receives the DNG and/or Apple's processed photo, grades it, saves to Photos.
 final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
@@ -22,6 +23,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     private var processed: Data?
     private var processedMetadata: [String: Any] = [:]
     private var captureError: Error?
+    private var flashLogged = false
 
     init(saveMode: SaveMode, options: DevelopOptions, developQueue: DispatchQueue,
          willCapture: @escaping () -> Void,
@@ -47,6 +49,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error { captureError = error; return }
+        if !flashLogged { flashLogged = true; FlashLog.shot(photo) }
         if photo.isRawPhoto {
             dng = photo.fileDataRepresentation()
             rawMetadata = photo.metadata
@@ -95,5 +98,22 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
                 }
             }
         }
+    }
+}
+
+/// Debug log line for a shot taken with the flash on: whether it fired, and the ISO / shutter the
+/// photo actually got (Debug › match-log.txt). With the "flash asked" line before it, this shows
+/// whether iOS changed the exposure for the flash.
+enum FlashLog {
+    static func shot(_ photo: AVCapturePhoto) {
+        let r = photo.resolvedSettings
+        guard r.isFlashEnabled else { return }
+        let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+        let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.intValue ?? 0
+        let t = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue ?? 0
+        let shutter = t > 0 ? (t < 1 ? "1/\(Int((1 / t).rounded()))" : String(format: "%.1f", t)) : "?"
+        let flashTag = (exif[kCGImagePropertyExifFlash as String] as? NSNumber)?.intValue ?? -1
+        let line = "flash fired · shot: ISO \(iso) \(shutter) s · EXIF flash \(flashTag)"
+        DispatchQueue.global(qos: .utility).async { PreviewMatcher.log(line) }
     }
 }

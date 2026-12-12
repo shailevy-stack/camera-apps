@@ -85,6 +85,11 @@ final class CameraController: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(heicSize.rawValue, forKey: "heicSize") }
     }
     @Published private(set) var isFront = false
+    /// Flash: ON / OFF only (never AUTO), remembered across launches. Never on the selfie camera.
+    /// Read at each press, so in MULTI FREE it can change from shot to shot.
+    @Published var flashOn: Bool = UserDefaults.standard.bool(forKey: "flashOn") {
+        didSet { UserDefaults.standard.set(flashOn, forKey: "flashOn") }
+    }
     /// True while the lens is still hunting after a tap or a scene change.
     @Published private(set) var isFocusing = false
 
@@ -889,6 +894,7 @@ final class CameraController: NSObject, ObservableObject {
         let recipe = self.look
         let zoom = currentZoom
         let heic = heicSize
+        let flashWanted = flashOn
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         processingCount += 1
 
@@ -985,10 +991,13 @@ final class CameraController: NSObject, ObservableObject {
             let bridged = noRaw && look != .apple
             let singleFrame = (wantRaw && mode == .bayer) || bridged
             settings.photoQualityPrioritization = singleFrame ? .speed : .balanced
+            let flashed = applyFlash(settings, wanted: flashWanted, what: "single")
             // Grab the live frame of this moment: its brightness anchors the RAW develop's exposure,
-            // and it's compared with the developed RAW later.
+            // and it's compared with the developed RAW later. Not with flash: the live view never saw
+            // the flash, so anchoring to it would pull the photo back down to the room's light, and
+            // the preview match would learn a wrong pair. A flash shot keeps the exposure it was shot at.
             let key = matchKey(look: look, mode: mode, front: device?.position == .front)
-            let liveSample: [Float]? = videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
+            let liveSample: [Float]? = flashed ? nil : videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
             let previewSample: [Float]? = liveSample
             var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
                                          crop: currentZoom, mirror: device?.position == .front)
@@ -1051,6 +1060,7 @@ final class CameraController: NSObject, ObservableObject {
         let recipe = self.look
         let zoom = currentZoom, heic = heicSize
         let count = multiCount, interval = multiInterval, blend = multiBlend
+        let flashWanted = flashOn
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         processingCount += 1
 
@@ -1074,7 +1084,9 @@ final class CameraController: NSObject, ObservableObject {
             // One camera, one roll: the same exposure and colour for every frame.
             let restore = holdExposure(d)
             bursting = true
-            let liveSample: [Float]? = videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
+            // Timed MULTI: every exposure follows the flash setting as it was at the press.
+            let flashUsable = flashWanted && flashReady(notify: true)
+            let liveSample: [Float]? = flashUsable ? nil : videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
             var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
                                          crop: zoom, mirror: d.position == .front)
             options.recipe = recipe
@@ -1100,6 +1112,7 @@ final class CameraController: NSObject, ObservableObject {
                     let s = AVCapturePhotoSettings(rawPixelFormatType: format)
                     if needBig && mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
                     s.photoQualityPrioritization = .speed
+                    if flashUsable { _ = applyFlash(s, wanted: true, what: "multi \(i + 1)/\(count)") }
                     collector.expect(s.uniqueID, index: i)
                     photoOutput.capturePhoto(with: s, delegate: collector)
                 }
@@ -1114,6 +1127,7 @@ final class CameraController: NSObject, ObservableObject {
         let recipe = self.look
         let zoom = currentZoom, heic = heicSize
         let count = multiCount, blend = multiBlend
+        let flashWanted = flashOn
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         sessionQueue.async { [self] in
@@ -1139,15 +1153,17 @@ final class CameraController: NSObject, ObservableObject {
                                    willCapture: { [weak self] in self?.blink() })
                 freeRun = run
             }
-            let liveSample: [Float]? = videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
+            let s = AVCapturePhotoSettings(rawPixelFormatType: format)
+            if (heic != .mp12 || zoom > 1) && mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
+            s.photoQualityPrioritization = .speed
+            // FREE: flash per shot, as set at this press.
+            let flashed = applyFlash(s, wanted: flashWanted, what: "free \(run.requested + 1)/\(run.count)")
+            let liveSample: [Float]? = flashed ? nil : videoQueue.sync { lastFrame.flatMap(MatchSampler.sample) }
             var options = DevelopOptions(look: look, grade: grade, heicMegapixels: heic.megapixels,
                                          crop: zoom, mirror: d.position == .front)
             options.recipe = recipe
             options.targetMidtone = liveSample.flatMap(MatchSampler.midtone)
             options.recoverHighlights = true
-            let s = AVCapturePhotoSettings(rawPixelFormatType: format)
-            if (heic != .mp12 || zoom > 1) && mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
-            s.photoQualityPrioritization = .speed
             run.shoot(s, options: options, output: photoOutput)
             let taken = run.requested, total = run.count, id = ObjectIdentifier(run)
             DispatchQueue.main.async { self.freeShown = id; self.freeTaken = taken; self.freeCount = total }
@@ -1178,6 +1194,42 @@ final class CameraController: NSObject, ObservableObject {
             self?.sessionQueue.async { self?.freeEnding[id] = nil }
             if keep { self?.captureFinished(id: nil, result: result) }
         }
+    }
+
+    // MARK: - Flash
+
+    /// sessionQueue: can the flash fire now? Not on the selfie camera or a lens without one; iOS also
+    /// switches it off for a while when the phone is hot or the battery low (then: a short notice).
+    private func flashReady(notify: Bool) -> Bool {
+        guard let d = device, d.position != .front, d.hasFlash,
+              photoOutput.supportedFlashModes.contains(.on) else { return false }
+        guard d.isFlashAvailable else {
+            if notify {
+                DispatchQueue.main.async {
+                    self.errorMessage = "Flash not available right now (phone too hot or battery low): taken without flash."
+                }
+            }
+            return false
+        }
+        return true
+    }
+
+    /// sessionQueue: switch the flash on for this shot if it's wanted and can fire. Returns whether it
+    /// was set. Logs what the camera was set to (Debug › match-log.txt), so a test shows how iOS
+    /// treats the flash with manual ISO / shutter.
+    @discardableResult
+    private func applyFlash(_ s: AVCapturePhotoSettings, wanted: Bool, what: String) -> Bool {
+        guard wanted, flashReady(notify: true) else { return false }
+        s.flashMode = .on
+        let m = manual
+        let exposure = m.isoAuto && m.shutterAuto ? "auto"
+            : (!m.isoAuto && !m.shutterAuto ? "manual" : (m.isoAuto ? "shutter manual" : "ISO manual"))
+        let iso = device.map { Int($0.iso.rounded()) } ?? 0
+        let dur = device?.exposureDuration.seconds ?? 0
+        let shutterText = dur > 0 ? (dur < 1 ? "1/\(Int((1 / dur).rounded()))" : String(format: "%.1f", dur)) : "?"
+        let line = "flash asked · \(what) · exposure \(exposure) · before: ISO \(iso) \(shutterText) s"
+        DispatchQueue.global(qos: .utility).async { PreviewMatcher.log(line) }
+        return true
     }
 
     /// sessionQueue: lock auto exposure / auto white balance where they're on; returns how to undo it.

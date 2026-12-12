@@ -663,31 +663,38 @@ private struct BottomBar: View {
     let lookName: String?
 
     var body: some View {
-        // Three columns: library | shutter | MULTI + LOOK. The side columns are equally wide, so the
-        // shutter stays centred and nothing slides under it, down to 320 pt wide (Display Zoom, mini).
-        HStack(spacing: 8) {
-            Button {
-                gallery.reload()
-                if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
-            } label: {
-                ZStack {
-                    if let thumb = camera.lastThumbnail {
-                        Image(uiImage: thumb).resizable().scaledToFill()
-                    } else if let first = gallery.assets.first {
-                        AssetThumbnail(asset: first, showBadges: false)
-                    } else {
-                        Theme.surface
+        // Layout B: library · FLASH | shutter | MULTI · LOOK. The side columns are equally wide, so the
+        // shutter stays centred; in each, equal spacers make the gap between the two buttons the same
+        // as the gap to the shutter (≈24 pt at 390 wide, ≈7 pt at 320: Display Zoom, mini).
+        // LOOK is 48 pt like the library thumbnail, so the sides mirror (48 + 44 | 44 + 48).
+        HStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Button {
+                    gallery.reload()
+                    if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
+                } label: {
+                    ZStack {
+                        if let thumb = camera.lastThumbnail {
+                            Image(uiImage: thumb).resizable().scaledToFill()
+                        } else if let first = gallery.assets.first {
+                            AssetThumbnail(asset: first, showBadges: false)
+                        } else {
+                            Theme.surface
+                        }
+                        if camera.processingCount > 0 {
+                            Color.black.opacity(0.45)
+                            ProgressView().tint(Theme.text).scaleEffect(0.8)
+                        }
                     }
-                    if camera.processingCount > 0 {
-                        Color.black.opacity(0.45)
-                        ProgressView().tint(Theme.text).scaleEffect(0.8)
-                    }
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .accessibilityLabel("Open gallery")
+                Spacer(minLength: 6)
+                FlashButton()
+                Spacer(minLength: 6)
             }
-            .accessibilityLabel("Open gallery")
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
 
             Button { camera.capture() } label: {
                 ZStack {
@@ -703,7 +710,8 @@ private struct BottomBar: View {
             }
             .accessibilityLabel(camera.multiCount > 1 ? "Take multiple exposure" : "Take photo")
 
-            HStack(spacing: 8) {
+            HStack(spacing: 0) {
+                Spacer(minLength: 6)
                 Button { showMulti = true } label: {
                     VStack(spacing: 3) {
                         CapsLabel(text: "MULTI").lineLimit(1).frame(height: 12)
@@ -718,7 +726,7 @@ private struct BottomBar: View {
                 .accessibilityLabel("Multiple exposure")
                 .disabled(camera.freeCount > 0)                 // not mid-run
                 .opacity(camera.freeCount > 0 ? 0.35 : 1)
-
+                Spacer(minLength: 6)
                 Button { showStrip.toggle() } label: {
                     // Same two fixed lines as MULTI, so the labels line up even when the name shrinks to fit.
                     VStack(spacing: 3) {
@@ -730,14 +738,38 @@ private struct BottomBar: View {
                             .minimumScaleFactor(0.5)
                             .frame(height: 15)
                     }
-                    .frame(minWidth: 44, maxWidth: 66, minHeight: 48, maxHeight: 48)
+                    .frame(width: 48, height: 48)      // as wide as the library: the two sides mirror
                 }
                 .accessibilityLabel(showStrip ? "Hide looks" : "Show looks")
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 18)
         .padding(.bottom, 10)
+    }
+}
+
+/// FLASH: ON / OFF only (never AUTO), same two lines as MULTI. Greyed out on the selfie camera.
+private struct FlashButton: View {
+    @EnvironmentObject private var camera: CameraController
+
+    var body: some View {
+        let on = camera.flashOn && !camera.isFront
+        Button { camera.flashOn.toggle() } label: {
+            VStack(spacing: 3) {
+                CapsLabel(text: "FLASH").lineLimit(1).frame(height: 12)
+                Text(on ? "ON" : "OFF")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(on ? Theme.accent : Theme.secondary)
+                    .lineLimit(1)
+                    .frame(height: 15)
+            }
+            .frame(width: 44, height: 48)
+        }
+        .accessibilityLabel("Flash")
+        .accessibilityValue(on ? "On" : "Off")
+        .disabled(camera.isFront)
+        .opacity(camera.isFront ? 0.35 : 1)
     }
 }
 

@@ -84,6 +84,7 @@ final class MultiExposureCollector: NSObject, AVCapturePhotoCaptureDelegate {
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if error == nil, photo.isRawPhoto { FlashLog.shot(photo) }
         guard error == nil, photo.isRawPhoto, let data = photo.fileDataRepresentation() else {
             if let error { lock.withLock { if firstError == nil { firstError = error } } }
             return
@@ -281,6 +282,7 @@ final class FreeMultiRun: NSObject, AVCapturePhotoCaptureDelegate {
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if error == nil, photo.isRawPhoto { FlashLog.shot(photo) }
         guard error == nil, photo.isRawPhoto, let data = photo.fileDataRepresentation() else {
             if let error { lock.withLock { if firstError == nil { firstError = error } } }
             return
