@@ -114,6 +114,6 @@ enum FlashLog {
         let shutter = t > 0 ? (t < 1 ? "1/\(Int((1 / t).rounded()))" : String(format: "%.1f", t)) : "?"
         let flashTag = (exif[kCGImagePropertyExifFlash as String] as? NSNumber)?.intValue ?? -1
         let line = "flash fired · shot: ISO \(iso) \(shutter) s · EXIF flash \(flashTag)"
-        DispatchQueue.global(qos: .utility).async { PreviewMatcher.log(line) }
+        DispatchQueue.global(qos: .utility).async { MatchDebug.log(line) }
     }
 }

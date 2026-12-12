@@ -1228,7 +1228,7 @@ final class CameraController: NSObject, ObservableObject {
         let dur = device?.exposureDuration.seconds ?? 0
         let shutterText = dur > 0 ? (dur < 1 ? "1/\(Int((1 / dur).rounded()))" : String(format: "%.1f", dur)) : "?"
         let line = "flash asked · \(what) · exposure \(exposure) · before: ISO \(iso) \(shutterText) s"
-        DispatchQueue.global(qos: .utility).async { PreviewMatcher.log(line) }
+        DispatchQueue.global(qos: .utility).async { MatchDebug.log(line) }
         return true
     }
 
