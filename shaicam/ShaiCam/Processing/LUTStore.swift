@@ -33,6 +33,10 @@ final class LUTStore: ObservableObject {
     /// Bump to replace the whole library with the LUTs bundled in the app.
     static let starterSet = 4
 
+    /// Bundled LUTs added after the starter set: each is copied into the library once,
+    /// keeping the user's other LUTs and looks. Append new file names here.
+    static let additions = ["Kodak_Portra_800.cube"]
+
     init() {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -65,7 +69,21 @@ final class LUTStore: ObservableObject {
                 if seededFirst == nil { seededFirst = url.lastPathComponent }
             }
             UserDefaults.standard.set(Self.starterSet, forKey: "starterLUTSet")
+            // A full reseed already copied every bundled LUT, additions included.
+            UserDefaults.standard.set(Self.additions, forKey: "addedLUTs")
         }
+        // LUTs added to the bundle later: copied in once, without touching the rest of the
+        // library. Deleting one afterwards keeps it deleted.
+        var added = UserDefaults.standard.stringArray(forKey: "addedLUTs") ?? []
+        for name in Self.additions where !added.contains(name) {
+            let dest = folder.appendingPathComponent(name)
+            if let src = Bundle.main.url(forResource: (name as NSString).deletingPathExtension, withExtension: "cube"),
+               !fm.fileExists(atPath: dest.path) {
+                try? fm.copyItem(at: src, to: dest)
+            }
+            added.append(name)
+        }
+        UserDefaults.standard.set(added, forKey: "addedLUTs")
         rescan()
         if selectedID == nil, let seededFirst, entries.contains(where: { $0.id == seededFirst }) {
             select(seededFirst)
