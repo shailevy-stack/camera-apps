@@ -27,6 +27,11 @@ final class ErrorCamera: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(longMode.rawValue, forKey: "longMode"); pushControls() }
     }
     /// RAW on: keep a master for the editor (single frames also save their DNG to Photos).
+    /// Flash: ON / OFF only (never AUTO), remembered. Never on the selfie camera; LIVE ND (video frames)
+    /// can't take it. Read at each press, so in MULTI FREE it can change from shot to shot.
+    @Published var flashOn: Bool = UserDefaults.standard.bool(forKey: "flashOn") {
+        didSet { UserDefaults.standard.set(flashOn, forKey: "flashOn") }
+    }
     @Published var saveRaw: Bool = UserDefaults.standard.bool(forKey: "saveRaw") {
         didSet { UserDefaults.standard.set(saveRaw, forKey: "saveRaw") }
     }
@@ -642,6 +647,7 @@ final class ErrorCamera: NSObject, ObservableObject {
             stack.gap = multiInterval
         }
         stack.mirror = isFront
+        stack.flash = flashOn && !isFront && !plan.video
         // RAW means a real DNG: only a single frame has one. Multiples and long-shutter stacks are
         // baked into the JPG (their linear masters are 50–100 MB; switched off for now).
         stack.keepMaster = saveRaw
@@ -752,6 +758,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
         let settings = AVCapturePhotoSettings(rawPixelFormatType: format)
         settings.photoQualityPrioritization = .speed
+        if stack.flash && index == 0 { armFlash(settings, stack: stack, exposure: exposure) }
         let id = settings.uniqueID
         let total = plan.frames
         let exposures = stack.exposures
@@ -800,6 +807,20 @@ final class ErrorCamera: NSObject, ObservableObject {
             })
         inFlight[id] = delegate
         photoOutput.capturePhoto(with: settings, delegate: delegate)
+    }
+
+    /// sessionQueue: flash on this frame (the first of an exposure) if it can fire. iOS then picks this
+    /// frame's ISO and shutter itself, whatever the plan says; the develop pushes from its EXIF.
+    private func armFlash(_ settings: AVCapturePhotoSettings, stack: FrameStack, exposure: Int) {
+        guard let d = device, d.position != .front, d.hasFlash,
+              photoOutput.supportedFlashModes.contains(.on) else { return }
+        guard d.isFlashAvailable else {
+            stack.log.add("flash  not available (hot / battery)")
+            DispatchQueue.main.async { self.errorMessage = "ERR flash not available (hot / battery): shot without it" }
+            return
+        }
+        settings.flashMode = .on
+        stack.log.add(String(format: "flash  exposure %d  plan ISO %.0f  t %.6fs", exposure + 1, stack.plan.iso, stack.plan.duration))
     }
 
     /// sessionQueue: the sensor goes back to the viewfinder.

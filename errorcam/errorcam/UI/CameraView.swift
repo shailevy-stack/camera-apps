@@ -472,52 +472,38 @@ private struct BottomBar: View {
     @Binding var showMulti: Bool
 
     var body: some View {
-        HStack {
+        // Same layout as ShaiCam: library · FLASH | shutter | MULTI · COL/B&W. Equal side columns keep
+        // the shutter centred; equal spacers make the gap between two buttons the same as the gap
+        // to the shutter.
+        HStack(spacing: 0) {
             HStack(spacing: 0) {
-            Button {
-                gallery.reload()
-                if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
-            } label: {
-                ZStack {
-                    if let thumb = camera.lastThumbnail {
-                        Image(uiImage: thumb).resizable().scaledToFill()
-                    } else if let first = gallery.assets.first {
-                        AssetThumbnail(asset: first, showBadges: false)
-                    } else {
-                        Theme.surface
+                Button {
+                    gallery.reload()
+                    if gallery.assets.isEmpty { showGallery = true } else { showLatest = true }
+                } label: {
+                    ZStack {
+                        if let thumb = camera.lastThumbnail {
+                            Image(uiImage: thumb).resizable().scaledToFill()
+                        } else if let first = gallery.assets.first {
+                            AssetThumbnail(asset: first, showBadges: false)
+                        } else {
+                            Theme.surface
+                        }
+                        if camera.processingCount > 0 {
+                            Color.black.opacity(0.5)
+                            Text("\(camera.processingCount)").font(Mono.font(13, bold: true)).foregroundStyle(Theme.text)
+                        }
                     }
-                    if camera.processingCount > 0 {
-                        Color.black.opacity(0.5)
-                        Text("\(camera.processingCount)").font(Mono.font(13, bold: true)).foregroundStyle(Theme.text)
-                    }
+                    .frame(width: 50, height: 50)
+                    .clipped()
+                    .overlay(Rectangle().stroke(Theme.border, lineWidth: 1))
                 }
-                .frame(width: 50, height: 50)
-                .clipped()
-                .overlay(Rectangle().stroke(Theme.border, lineWidth: 1))
+                .accessibilityLabel("Open gallery")
+                Spacer(minLength: 2)
+                FlashButton()
+                Spacer(minLength: 2)
             }
-            .accessibilityLabel("Open gallery")
-
-            Spacer(minLength: 4)
-
-            // Between the thumbnail and the shutter.
-            Button { showMulti.toggle() } label: {
-                VStack(spacing: 3) {
-                    CapsLabel(text: "MULTI", color: showMulti ? Theme.accent : Theme.secondary, size: 9)
-                    Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
-                        .font(Mono.font(12, bold: true))
-                        .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.muted)
-                }
-                .frame(width: 50, height: 50)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Multiple exposure")
-            .disabled(camera.freeCount > 0)                         // not mid-run
-            .opacity(camera.freeCount > 0 ? 0.35 : 1)
-            }
-            .frame(width: 118, alignment: .leading)
-
-            Spacer()
+            .frame(maxWidth: .infinity)
 
             Button { camera.capture() } label: {
                 ZStack {
@@ -535,13 +521,56 @@ private struct BottomBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel(camera.multiCount > 1 ? "Take multiple exposure" : "Take photo")
 
-            Spacer()
-
-            BoxedSegments(options: FilmMode.allCases, selection: $camera.mode) { $0.rawValue }
-                .frame(width: 118, alignment: .trailing)
+            HStack(spacing: 0) {
+                Spacer(minLength: 2)
+                Button { showMulti.toggle() } label: {
+                    VStack(spacing: 3) {
+                        CapsLabel(text: "MULTI", color: showMulti ? Theme.accent : Theme.secondary, size: 9)
+                        Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
+                            .font(Mono.font(12, bold: true))
+                            .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.muted)
+                    }
+                    .frame(width: 44, height: 50)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Multiple exposure")
+                .disabled(camera.freeCount > 0)                         // not mid-run
+                .opacity(camera.freeCount > 0 ? 0.35 : 1)
+                Spacer(minLength: 2)
+                BoxedSegments(options: FilmMode.allCases, selection: $camera.mode) { $0.rawValue }
+                    .layoutPriority(1)
+            }
+            .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
+    }
+}
+
+/// [FLASH]: ON / OFF only (never AUTO). Greyed out on the selfie camera and when the next shot is
+/// LIVE ND (video frames can't take the flash); the setting itself is kept.
+private struct FlashButton: View {
+    @EnvironmentObject private var camera: ErrorCamera
+
+    var body: some View {
+        let blocked = camera.isFront || camera.plan?.video == true
+        let on = camera.flashOn && !blocked
+        Button { camera.flashOn.toggle() } label: {
+            VStack(spacing: 3) {
+                CapsLabel(text: "FLASH", color: Theme.secondary, size: 9)
+                Text(on ? "ON" : "OFF")
+                    .font(Mono.font(12, bold: true))
+                    .foregroundStyle(on ? Theme.accent : Theme.muted)
+            }
+            .frame(width: 44, height: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Flash")
+        .accessibilityValue(on ? "On" : "Off")
+        .disabled(blocked)
+        .opacity(blocked ? 0.35 : 1)
     }
 }
 

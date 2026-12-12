@@ -59,6 +59,8 @@ struct BoxedSegments<T: Hashable>: View {
                 Button { selection = option } label: {
                     Text(on ? "[\(label(option))]" : " \(label(option)) ")
                         .font(Mono.font(12, bold: on))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)                // narrow screens
                         .foregroundStyle(on ? Theme.text : Theme.secondary)
                         .frame(minHeight: 36)
                         .contentShape(Rectangle())

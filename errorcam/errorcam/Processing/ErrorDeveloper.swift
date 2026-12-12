@@ -106,6 +106,10 @@ enum ErrorDeveloper {
         let t = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue
         guard let iso, let t, iso > 0, t > 0 else { return fallback }
         let p = log2(k / (iso * t))
+        // A flash frame: iOS chose its own ISO and shutter, far from the plan. Trust its EXIF, so the
+        // room keeps errorcam's brightness and the flash lands on top (harsh, honest).
+        let flashTag = (exif?[kCGImagePropertyExifFlash as String] as? NSNumber)?.intValue ?? 0
+        if flashTag & 1 == 1 { return p }
         // EXIF ISO is rounded; trust it only near the plan.
         return abs(p - fallback) < 1 ? p : fallback
     }
@@ -154,6 +158,8 @@ final class FrameStack {
     var blend: MultiBlend = .average
     /// Seconds between the end of one exposure and the start of the next.
     var gap: Double = 0.5
+    /// Flash on the first frame of each exposure (single, CONFETTI's first frame, each exposure of a MULTI).
+    var flash = false
     private(set) var exposuresDone = 0
     /// The combined exposures so far, and a finished exposure's buffer kept for the next one.
     private var outer: CVPixelBuffer?
