@@ -42,6 +42,8 @@ struct ExposurePlan: Equatable {
 
 enum ExposurePlanner {
     static let maxDepth: Double = 12
+    /// The sensor-starving dial: up to this many stops of shorter shutter / higher ISO.
+    static let maxSensorStops: Double = 6
     static let maxShutter: Double = 8
     static let maxStackFrames = 24
     static let minStackFrames = 4
@@ -55,11 +57,18 @@ enum ExposurePlanner {
     /// - depth: stops of digital ND.
     /// - shutter: the user's shutter in seconds; nil = automatic (one frame, exposed like a normal camera
     ///   would — handheld shutter, ISO as low as the light allows — then starved by DEPTH).
-    static func plan(k: Double, depth: Double, shutter: Double?, limits L: SensorLimits) -> ExposurePlan {
+    static func plan(k: Double, depth: Double, sensorStops n: Double = 0, shutter: Double?,
+                     limits L: SensorLimits) -> ExposurePlan {
         let e = k / pow(2, depth)        // light the sensor should get per frame
 
         guard let t = shutter else {
-            let f = frameAuto(e, L)
+            var f = frameAuto(e, L)
+            if n > 0 {
+                // n stops less light, made up by the sensor's own gain: shutter n stops shorter, ISO n stops
+                // higher (capped at max ISO — then the push takes the rest, and the readout warns).
+                let short = max(f.duration / pow(2, n), L.minDuration)
+                f = (iso: min(max(e / short, L.minISO), L.maxISO), duration: short, floor: f.floor)
+            }
             return finish(ExposurePlan(iso: f.iso, duration: f.duration, frames: 1, interval: 0, push: 0,
                                        floorStops: f.floor), k: k, depth: depth)
         }

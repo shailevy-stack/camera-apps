@@ -3,12 +3,13 @@ import CoreGraphics
 
 /// The three controls of version 1.
 enum Control: String, CaseIterable, Identifiable {
-    case depth, shutter, ev
+    case depth, sensor, shutter, ev
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .depth: "PUSH"     // was DEPTH (Shai, 2026-12-13: push is the accurate term)
+        case .sensor: "ISO+"    // working title — Shai is naming it
         case .shutter: "SHUTTER"
         case .ev: "EXP.COMP"
         }

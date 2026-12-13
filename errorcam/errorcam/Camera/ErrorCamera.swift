@@ -16,6 +16,11 @@ final class ErrorCamera: NSObject, ObservableObject {
     @Published var depth: Double = UserDefaults.standard.object(forKey: "depth") as? Double ?? 4 {
         didSet { UserDefaults.standard.set(depth, forKey: "depth"); pushControls() }
     }
+    /// Starving in the sensor (Shai, 2026-12-13): n stops shorter shutter, ISO n stops higher, so the sensor
+    /// gets less light and its own gain makes up for it (PUSH makes up digitally). AUTO shutter, single frames.
+    @Published var sensorStops: Double = UserDefaults.standard.object(forKey: "sensorStops") as? Double ?? 0 {
+        didSet { UserDefaults.standard.set(sensorStops, forKey: "sensorStops"); pushControls() }
+    }
     /// nil = automatic: one frame, as short as DEPTH asks.
     @Published var shutter: Double? = UserDefaults.standard.object(forKey: "shutter") as? Double {
         didSet { UserDefaults.standard.set(shutter, forKey: "shutter"); pushControls() }
@@ -93,7 +98,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     // MARK: - Session internals (sessionQueue)
 
-    private struct Controls { var depth: Double; var shutter: Double?; var ev: Double; var longMode: LongMode = .confetti }
+    private struct Controls { var depth: Double; var sensor: Double; var shutter: Double?; var ev: Double; var longMode: LongMode = .confetti }
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "error.session")
@@ -105,7 +110,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     private var configured = false
     private var device: AVCaptureDevice?
     private var sensor = SensorLimits()
-    private var controls = Controls(depth: 4, shutter: nil, ev: 0)
+    private var controls = Controls(depth: 4, sensor: 0, shutter: nil, ev: 0)
     /// log2 of the scene's k.
     private var logK: Double?
     /// The last reading taken on auto exposure.
@@ -148,7 +153,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        controls = Controls(depth: depth, shutter: shutter, ev: ev, longMode: longMode)
+        controls = Controls(depth: depth, sensor: sensorStops, shutter: shutter, ev: ev, longMode: longMode)
         updateLook()
         NotificationCenter.default.addObserver(self, selector: #selector(subjectAreaChanged),
                                                name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
@@ -437,7 +442,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         }
         let c = controls
         let k = pow(2, lk + c.ev)
-        var capture = ExposurePlanner.plan(k: k, depth: c.depth, shutter: c.shutter, limits: sensor)
+        var capture = ExposurePlanner.plan(k: k, depth: c.depth, sensorStops: c.sensor, shutter: c.shutter, limits: sensor)
         if capture.stacked, c.longMode == .liveND, let t = c.shutter {
             capture = ExposurePlanner.liveND(k: k, depth: c.depth, shutter: t, limits: sensor, frameDuration: liveNDFrame)
         }
@@ -466,7 +471,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     }
 
     private func pushControls() {
-        let c = Controls(depth: depth, shutter: shutter, ev: ev, longMode: longMode)
+        let c = Controls(depth: depth, sensor: sensorStops, shutter: shutter, ev: ev, longMode: longMode)
         sessionQueue.async { [self] in
             controls = c
             if !capturing {
@@ -542,6 +547,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         let third = Double(direction) / 3
         switch c {
         case .depth: depth = (((depth + third) * 3).rounded() / 3).clamped(to: 0...ExposurePlanner.maxDepth)
+        case .sensor: sensorStops = (((sensorStops + third) * 3).rounded() / 3).clamped(to: 0...ExposurePlanner.maxSensorStops)
         case .shutter:
             let base = shutter ?? plan?.span ?? 1.0 / 125
             shutter = Self.snapShutter(base * pow(2, third)).clamped(to: shutterRange)
@@ -552,6 +558,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     func reset(_ c: Control) {
         switch c {
         case .depth: depth = 0
+        case .sensor: sensorStops = 0
         case .shutter: shutter = nil
         case .ev: ev = 0
         }
@@ -560,6 +567,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     func isDefault(_ c: Control) -> Bool {
         switch c {
         case .depth: depth == 0
+        case .sensor: sensorStops == 0
         case .shutter: shutter == nil
         case .ev: abs(ev) < 0.01
         }
@@ -569,6 +577,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     func dialValue(_ c: Control) -> Double {
         switch c {
         case .depth: depth
+        case .sensor: sensorStops
         case .shutter: log2(shutter ?? plan?.span ?? 1.0 / 125)
         case .ev: ev
         }
@@ -577,6 +586,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     func dialRange(_ c: Control) -> ClosedRange<Double> {
         switch c {
         case .depth: 0...ExposurePlanner.maxDepth
+        case .sensor: 0...ExposurePlanner.maxSensorStops
         case .shutter: log2(shutterRange.lowerBound)...log2(shutterRange.upperBound)
         case .ev: -3...3
         }
@@ -587,6 +597,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         let v = ((u.clamped(to: dialRange(c))) * 3).rounded() / 3
         switch c {
         case .depth: if v != depth { depth = v }
+        case .sensor: if v != sensorStops { sensorStops = v }
         case .shutter:
             let s = pow(2, v).clamped(to: shutterRange)
             if s != shutter { shutter = s }
@@ -598,6 +609,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     func dialLabel(_ c: Control, _ u: Double) -> String {
         switch c {
         case .depth: String(format: "%.0f", u)
+        case .sensor: String(format: "%.0f", u)
         case .shutter: Self.shutterText(pow(2, u))
         case .ev: u == 0 ? "0" : String(format: "%+.0f", u)
         }
@@ -606,6 +618,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     func valueText(_ c: Control) -> String {
         switch c {
         case .depth: return String(format: "%04.1f", depth)
+        case .sensor: return shutter == nil ? String(format: "%.1f", sensorStops) : "—"   // AUTO shutter only
         case .shutter: return shutter.map(Self.shutterText) ?? "AUTO"
         case .ev: return String(format: "%+.1f", ev)
         }

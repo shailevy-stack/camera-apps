@@ -456,6 +456,7 @@ private struct Dial: View {
     private var resetTitle: String {
         switch control {
         case .depth: "P0"
+        case .sensor: "0"
         case .shutter: "AUTO"
         case .ev: "±0"
         }
