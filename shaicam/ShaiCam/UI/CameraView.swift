@@ -15,6 +15,9 @@ struct CameraView: View {
     @State private var showLatest = false
     /// The multiple-exposure panel has the lower screen.
     @State private var showMulti = false
+    /// Away for 3 minutes or more (in the background): back on the viewfinder. Edits stay with their photo.
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var leftAt: Date?
     /// ✕ on a FREE multiple exposure: keep what's taken or discard.
     @State private var askStopFree = false
     @State private var focusMark: CGPoint?
@@ -167,6 +170,18 @@ struct CameraView: View {
             }
         }
         .onChange(of: activeParam) { _, p in if p != nil { showStrip = false; showMulti = false } }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                if leftAt == nil { leftAt = Date() }
+            case .active:
+                if let t = leftAt, Date().timeIntervalSince(t) >= 180 {
+                    showLatest = false; showGallery = false; showLUTs = false
+                }
+                leftAt = nil
+            default: break
+            }
+        }
         .onChange(of: showLatest || showGallery) { _, away in
             if away {
                 Task {

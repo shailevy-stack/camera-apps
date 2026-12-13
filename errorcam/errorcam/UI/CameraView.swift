@@ -12,8 +12,13 @@ struct CameraView: View {
     @State private var markTick = 0
     /// The multiple-exposure panel takes the place of the controls.
     @State private var showMulti = false
+    /// Away for 3 minutes or more (in the background): back on the viewfinder. Edits stay with their photo.
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var leftAt: Date?
     /// [X] on a FREE multiple exposure: keep what's taken or discard.
     @State private var askStopFree = false
+    /// Drag up / down on the viewfinder: exposure compensation, from where the drag began.
+    @State private var evDragStart: Double?
 
     var body: some View {
         ZStack {
@@ -28,6 +33,11 @@ struct CameraView: View {
                         camera.focusAndMeter(atPortraitPoint: imagePoint)
                         focusMark = viewPoint
                         markTick += 1
+                    }, onPan: { began, ended, dy in
+                        // Drag up = brighter: 120 pt per stop, snapped to 1/3 like the EV dial (±3).
+                        if began { evDragStart = camera.ev }
+                        if let start = evDragStart { camera.setDial(.ev, start - Double(dy) / 120) }
+                        if ended { evDragStart = nil }
                     }, blockedBottom: camera.isFront ? 0 : 56)
                     ViewfinderOverlay().allowsHitTesting(false)
                     if let p = focusMark {
@@ -38,6 +48,14 @@ struct CameraView: View {
                                 try? await Task.sleep(for: .seconds(1.6))
                                 focusMark = nil
                             }
+                    }
+                    if evDragStart != nil {
+                        Text(String(format: "EV %+.1f", camera.ev))
+                            .font(Mono.font(18, bold: true))
+                            .foregroundStyle(Theme.bg)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Theme.accent)
+                            .allowsHitTesting(false)
                     }
                     if camera.shutterBlink { Color.black }
                     if camera.freeCount > 0 {
@@ -107,6 +125,18 @@ struct CameraView: View {
             Button("CONTINUE", role: .cancel) {}
         }
         .onChange(of: camera.freeCount) { _, n in if n == 0 { askStopFree = false } }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                if leftAt == nil { leftAt = Date() }
+            case .active:
+                if let t = leftAt, Date().timeIntervalSince(t) >= 180 {
+                    showLatest = false; showGallery = false
+                }
+                leftAt = nil
+            default: break
+            }
+        }
         .onChange(of: showLatest || showGallery) { _, away in
             if away {
                 Task {

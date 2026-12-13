@@ -216,6 +216,11 @@ struct ProcessView: View {
         .background(Theme.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear { model.load() }
+        .onDisappear {
+            // However PROCESS closes ([DONE], or the app returning to the viewfinder after 3 minutes
+            // away), the edit goes into the photo — edits have no "save", they stick to the photo.
+            model.commit {}
+        }
         .confirmationDialog("SHARE AS", isPresented: $askingShare, titleVisibility: .visible) {
             Button("JPG") { shareEdit(raw: false) }
             Button("RAW (DNG)") { shareEdit(raw: true) }
