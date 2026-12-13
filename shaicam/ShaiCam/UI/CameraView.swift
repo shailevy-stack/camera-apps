@@ -358,7 +358,7 @@ private struct TopBar: View {
         }
         var t = "\(name) · \(CaptureResolution.text(res.framed(k)))"
         if res.zoom > 1.001 { t += " crop of \(CaptureResolution.text(res.wholeSensor(k)))" }
-        if mode == .bayer { t += " · fast, less range" }
+        if mode == .bayer { t += " · single frame" }   // one honest exposure: motion, flash, speed
         return t
     }
 
