@@ -29,7 +29,16 @@ final class ErrorCamera: NSObject, ObservableObject {
     /// RAW on: keep a master for the editor (single frames also save their DNG to Photos).
     /// Flash: ON / OFF only (never AUTO), remembered. Never on the selfie camera; LIVE ND (video frames)
     /// can't take it. Read at each press, so in MULTI FREE it can change from shot to shot.
-    @Published var flashOn: Bool = UserDefaults.standard.bool(forKey: "flashOn") {
+    /// Off when the app comes back after 3+ minutes away, also when iOS closed it meanwhile.
+    @Published var flashOn: Bool = {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: "flashOn") else { return false }
+        if let left = d.object(forKey: "leftAt") as? Date, Date().timeIntervalSince(left) >= 180 {
+            d.set(false, forKey: "flashOn")
+            return false
+        }
+        return true
+    }() {
         didSet { UserDefaults.standard.set(flashOn, forKey: "flashOn") }
     }
     @Published var saveRaw: Bool = UserDefaults.standard.bool(forKey: "saveRaw") {

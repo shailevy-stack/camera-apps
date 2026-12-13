@@ -87,7 +87,16 @@ final class CameraController: NSObject, ObservableObject {
     @Published private(set) var isFront = false
     /// Flash: ON / OFF only (never AUTO), remembered across launches. Never on the selfie camera.
     /// Read at each press, so in MULTI FREE it can change from shot to shot.
-    @Published var flashOn: Bool = UserDefaults.standard.bool(forKey: "flashOn") {
+    /// Off when the app comes back after 3+ minutes away, also when iOS closed it meanwhile.
+    @Published var flashOn: Bool = {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: "flashOn") else { return false }
+        if let left = d.object(forKey: "leftAt") as? Date, Date().timeIntervalSince(left) >= 180 {
+            d.set(false, forKey: "flashOn")
+            return false
+        }
+        return true
+    }() {
         didSet { UserDefaults.standard.set(flashOn, forKey: "flashOn") }
     }
     /// True while the lens is still hunting after a tap or a scene change.

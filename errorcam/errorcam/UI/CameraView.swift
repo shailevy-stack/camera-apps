@@ -129,11 +129,15 @@ struct CameraView: View {
             switch phase {
             case .background:
                 if leftAt == nil { leftAt = Date() }
+                // Also kept on disk: if iOS closes the app meanwhile, the next launch still knows.
+                UserDefaults.standard.set(leftAt, forKey: "leftAt")
             case .active:
                 if let t = leftAt, Date().timeIntervalSince(t) >= 180 {
                     showLatest = false; showGallery = false
+                    camera.flashOn = false          // back after 3+ minutes: flash off too
                 }
                 leftAt = nil
+                UserDefaults.standard.removeObject(forKey: "leftAt")
             default: break
             }
         }
