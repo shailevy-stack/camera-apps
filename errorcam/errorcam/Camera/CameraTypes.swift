@@ -8,7 +8,7 @@ enum Control: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .depth: "DEPTH"
+        case .depth: "PUSH"     // was DEPTH (Shai, 2026-12-13: push is the accurate term)
         case .shutter: "SHUTTER"
         case .ev: "EXP.COMP"
         }

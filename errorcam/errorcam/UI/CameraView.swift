@@ -253,14 +253,14 @@ private struct Telemetry: View {
                     (p.stacked ? "×\(p.frames) / \(ErrorCamera.shutterText(p.span))" : "×1", p.stacked ? Theme.accent : Theme.muted),
                 ])
                 line([
-                    ("PUSH", Theme.secondary),
+                    ("GAIN", Theme.secondary),      // the push actually applied (the PUSH control is the one asked for)
                     (String(format: "%+.1f", p.push), Theme.text),
                     ("EFF ISO \(ErrorCamera.isoText(p.effectiveISO))", Theme.text),
                     warning(p),
                 ])
             } else {
                 line([("SNS", Theme.secondary), ("— waiting for the meter", Theme.muted)])
-                line([("PUSH", Theme.secondary), ("—", Theme.muted)])
+                line([("GAIN", Theme.secondary), ("—", Theme.muted)])
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -368,7 +368,7 @@ private struct Crosshair: View {
     }
 }
 
-// MARK: - DEPTH · SHUTTER · EXP.COMP
+// MARK: - PUSH · SHUTTER · EXP.COMP
 
 private struct ControlCells: View {
     @EnvironmentObject private var camera: ErrorCamera
@@ -455,7 +455,7 @@ private struct Dial: View {
 
     private var resetTitle: String {
         switch control {
-        case .depth: "D0"
+        case .depth: "P0"
         case .shutter: "AUTO"
         case .ev: "±0"
         }
