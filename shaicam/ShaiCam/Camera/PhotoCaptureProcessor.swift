@@ -17,6 +17,8 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     /// look), for the RAW match of cameras without RAW (InputProfile).
     private let learnBridge: ((Data, CIImage) -> Void)?
     private let completion: (Result<UIImage?, Error>) -> Void
+    /// The real sizes this shot is taken at (RAW, Apple's processed photo), as soon as they're known.
+    var measured: ((CMVideoDimensions, CMVideoDimensions) -> Void)?
 
     private var dng: Data?
     private var rawMetadata: [String: Any] = [:]
@@ -41,6 +43,10 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         self.willCapture = willCapture
         self.developed = developed
         self.completion = completion
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, willBeginCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        measured?(resolvedSettings.rawPhotoDimensions, resolvedSettings.photoDimensions)
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {

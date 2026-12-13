@@ -94,6 +94,12 @@ final class CameraController: NSObject, ObservableObject {
     @Published private(set) var isFocusing = false
 
     @Published private(set) var proRAWSupported = true
+    /// What the selected camera really delivers (megapixels per format), for the labels.
+    @Published private(set) var resolution = CaptureResolution()
+    /// sessionQueue: sizes real shots came out at, per camera and format — they win over what the
+    /// hardware reports up front, so a label is never more than one shot away from the truth.
+    private var measuredMP: [String: Double] =
+        (UserDefaults.standard.dictionary(forKey: "measuredMP") as? [String: Double]) ?? [:]
     /// Whether this iPhone can shoot ProRAW at all (checked once with the main camera).
     private var phoneHasProRAW: Bool?
     @Published private(set) var processingCount = 0
@@ -257,6 +263,7 @@ final class CameraController: NSObject, ObservableObject {
         configureVideoConnection()
         session.commitConfiguration()
         configured = true
+        publishResolution()
 
         // Lens row in 35 mm equivalents: 13 · 24 · 48 (2× crop of the main camera) · 100 · 200 (2× crop of the tele).
         let wideFOV = Double(wide.activeFormat.videoFieldOfView)
@@ -366,6 +373,7 @@ final class CameraController: NSObject, ObservableObject {
             session.beginConfiguration()
             configurePhotoOutput()
             session.commitConfiguration()
+            publishResolution()
         }
     }
 
@@ -439,6 +447,50 @@ final class CameraController: NSObject, ObservableObject {
         // so the DNG always keeps the full sensor and the result is predictable.
         currentZoom = zoom
         videoQueue.async { self.previewCrop = zoom }
+        publishResolution()
+    }
+
+    // MARK: - Resolution (what the labels say)
+
+    private static func megapixels(_ d: CMVideoDimensions) -> Double {
+        Double(d.width) * Double(d.height) / 1_000_000
+    }
+
+    /// sessionQueue: read what the selected camera can really do, from the hardware (never the model name).
+    private func publishResolution() {
+        guard let d = device else { return }
+        let id = d.uniqueID
+        let largest = Self.megapixels(photoOutput.maxPhotoDimensions)
+        let smallest = d.activeFormat.supportedMaxPhotoDimensions.map(Self.megapixels).min() ?? largest
+        let hasPro = photoOutput.isAppleProRAWSupported
+        // With ProRAW switched on the output only lists ProRAW formats; sensor RAW comes with ProRAW.
+        let hasBayer = photoOutput.availableRawPhotoPixelFormatTypes.contains(where: {
+            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        }) || (hasPro && photoOutput.isAppleProRAWEnabled)
+        // Up front: ProRAW is taken at the largest size, sensor RAW at the camera's default (smallest),
+        // Apple's photo at the largest. A real shot replaces each guess with the size it came out at.
+        let res = CaptureResolution(
+            proRAW: hasPro ? (measuredMP["\(id)|\(RawMode.proRAW.rawValue)"] ?? largest) : nil,
+            sensorRAW: hasBayer ? (measuredMP["\(id)|\(RawMode.bayer.rawValue)"] ?? smallest) : nil,
+            processed: measuredMP["\(id)|processed"] ?? largest,
+            zoom: Double(currentZoom))
+        DispatchQueue.main.async { if self.resolution != res { self.resolution = res } }
+    }
+
+    /// sessionQueue: remember the size a shot really came out at.
+    private func recordMeasured(deviceID: String, rawMode: RawMode?, raw: CMVideoDimensions,
+                                processed: CMVideoDimensions, processedIsFull: Bool) {
+        var changed = false
+        func put(_ key: String, _ dims: CMVideoDimensions) {
+            guard dims.width > 0, dims.height > 0 else { return }
+            let mp = Self.megapixels(dims)
+            if measuredMP[key] != mp { measuredMP[key] = mp; changed = true }
+        }
+        if let rawMode { put("\(deviceID)|\(rawMode.rawValue)", raw) }
+        if processedIsFull { put("\(deviceID)|processed", processed) }
+        guard changed else { return }
+        UserDefaults.standard.set(measuredMP, forKey: "measuredMP")
+        if device?.uniqueID == deviceID { publishResolution() }
     }
 
     // MARK: - Manual controls (called from UI)
@@ -1048,6 +1100,16 @@ final class CameraController: NSObject, ObservableObject {
                 },
                 learnBridge: bridgeHook,
                 completion: { [weak self] result in self?.captureFinished(id: id, result: result) })
+            if let shotDevice = device?.uniqueID {
+                let rawUsed: RawMode? = wantRaw ? mode : nil
+                let fullProcessed = needBig && (!wantRaw || mode == .proRAW)   // same rule as maxPhotoDimensions above
+                processor.measured = { [weak self] raw, processed in
+                    self?.sessionQueue.async {
+                        self?.recordMeasured(deviceID: shotDevice, rawMode: rawUsed, raw: raw,
+                                             processed: processed, processedIsFull: fullProcessed)
+                    }
+                }
+            }
             inFlight[id] = processor
             photoOutput.capturePhoto(with: settings, delegate: processor)
         }

@@ -1,8 +1,8 @@
 import Foundation
 
 enum RawMode: String, CaseIterable, Identifiable {
-    case proRAW = "ProRAW"     // 48 MP, Apple's multi-frame processing, still a DNG
-    case bayer = "RAW"         // single-frame sensor RAW (12 MP)
+    case proRAW = "ProRAW"     // Apple's multi-frame processing, still a DNG (size: see CaptureResolution)
+    case bayer = "RAW"         // single-frame sensor RAW
     var id: String { rawValue }
 }
 
@@ -46,6 +46,60 @@ enum HeicSize: String, CaseIterable, Identifiable {
         case .mp24: 24
         case .mp48: 48
         }
+    }
+}
+
+/// What the selected camera really delivers, as this phone's hardware reports it — and, once a shot has
+/// been taken with that camera and RAW format, the size that shot actually came out at. Nothing here
+/// is assumed from the iPhone model, so the labels are true on any phone and any lens.
+struct CaptureResolution: Equatable {
+    /// Whole-sensor megapixels of the selected camera; nil = this camera can't shoot that format.
+    var proRAW: Double?
+    var sensorRAW: Double?
+    /// Apple's processed photo at full size (the source when there's no RAW, or with the Apple look).
+    var processed: Double = 12
+    /// 2 on the 48 / 200 mm crops: the frame is a quarter of the sensor.
+    var zoom: Double = 1
+
+    enum Kind { case proRAW, sensorRAW, heic }
+
+    /// What a shot will really be with the chosen RAW format — the same fallbacks the capture uses
+    /// (ProRAW → sensor RAW; sensor RAW → Apple's photo as HEIC).
+    func kind(for mode: RawMode) -> Kind {
+        switch mode {
+        case .proRAW: proRAW != nil ? .proRAW : (sensorRAW != nil ? .sensorRAW : .heic)
+        case .bayer: sensorRAW != nil ? .sensorRAW : .heic
+        }
+    }
+
+    /// Megapixels of the framed picture (the crop on 48 / 200 mm; the DNG itself keeps the whole sensor).
+    func framed(_ kind: Kind) -> Double {
+        let whole: Double
+        switch kind {
+        case .proRAW: whole = proRAW ?? processed
+        case .sensorRAW: whole = sensorRAW ?? processed
+        case .heic: whole = processed
+        }
+        return whole / (zoom * zoom)
+    }
+
+    func wholeSensor(_ kind: Kind) -> Double {
+        switch kind {
+        case .proRAW: proRAW ?? processed
+        case .sensorRAW: sensorRAW ?? processed
+        case .heic: processed
+        }
+    }
+
+    /// The largest graded HEIC this gives: ShaiCam scales down, never up.
+    func heicSource(for mode: RawMode, appleLook: Bool) -> Double {
+        let k = kind(for: mode)
+        return framed(appleLook ? .heic : k)
+    }
+
+    /// "48 MP", "12 MP", "3.0 MP" — whole megapixels rounded down, as Apple counts them (8064 × 6048 = 48.8 → 48).
+    static func text(_ mp: Double) -> String {
+        mp >= 9.5 ? "\(Int(mp)) MP" : String(format: "%.1f MP", mp)
     }
 }
 

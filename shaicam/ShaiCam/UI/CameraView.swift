@@ -339,22 +339,71 @@ private struct TopBar: View {
     @Binding var showLUTManager: Bool
     @State private var exportItems: ShareItems?
 
+    private var res: CaptureResolution { camera.resolution }
+    private var shotKind: CaptureResolution.Kind { res.kind(for: camera.rawMode) }
+
+    private func kindName(_ k: CaptureResolution.Kind) -> String {
+        switch k { case .proRAW: "PRORAW"; case .sensorRAW: "RAW"; case .heic: "HEIC" }
+    }
+
+    /// Menu entry for a RAW format, as the selected camera really does it.
+    private func formatLabel(_ mode: RawMode) -> String {
+        let k = res.kind(for: mode)
+        let name = mode == .proRAW ? "ProRAW" : "Sensor RAW"
+        let wanted: CaptureResolution.Kind = mode == .proRAW ? .proRAW : .sensorRAW
+        guard k == wanted else {
+            // Not on this camera: say what the shot becomes instead.
+            let instead = k == .sensorRAW ? "sensor RAW" : "HEIC"
+            return "\(name) · not on this camera → \(instead) \(CaptureResolution.text(res.framed(k)))"
+        }
+        var t = "\(name) · \(CaptureResolution.text(res.framed(k)))"
+        if res.zoom > 1.001 { t += " crop of \(CaptureResolution.text(res.wholeSensor(k)))" }
+        if mode == .bayer { t += " · fast, less range" }
+        return t
+    }
+
+    private var heicSourceMP: Double {
+        res.heicSource(for: camera.rawMode, appleLook: camera.baseLook == .apple)
+    }
+    /// Sizes smaller than or equal to what this camera gives.
+    private var heicChoices: [HeicSize] {
+        HeicSize.allCases.filter { $0.megapixels <= heicSourceMP * 1.05 }
+    }
+    /// The HEIC really saved: the chosen size, or the camera's full size when that's smaller.
+    private var heicOut: Double { min(camera.heicSize.megapixels, heicSourceMP) }
+    /// A "full" row when the camera's own size is clearly bigger than the largest fixed size it can give.
+    private var fullShown: Bool {
+        heicChoices.last.map { $0.megapixels < heicSourceMP * 0.95 } ?? true
+    }
+    /// nil = "full" (the chosen size is bigger than this camera gives).
+    private var heicBinding: Binding<HeicSize?> {
+        Binding(
+            get: {
+                if heicChoices.contains(camera.heicSize) { return camera.heicSize }
+                return fullShown ? nil : heicChoices.last
+            },
+            set: { new in
+                if let new { camera.heicSize = new }
+                else if let biggest = HeicSize.allCases.last { camera.heicSize = biggest }
+            })
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             Menu {
                 Picker("RAW format", selection: $camera.rawMode) {
                     if camera.proRAWSupported {
-                        Text("ProRAW · 48 MP").tag(RawMode.proRAW)
+                        Text(formatLabel(.proRAW)).tag(RawMode.proRAW)
                     }
-                    Text("Sensor RAW · 12 MP · fast, less range").tag(RawMode.bayer)
+                    Text(formatLabel(.bayer)).tag(RawMode.bayer)
                 }
             } label: {
                 // A multiple exposure is baked into the HEIC: no RAW is kept, so don't say RAW.
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(camera.multiCount > 1 ? "MULTI" : (camera.rawMode == .proRAW ? "PRORAW" : "RAW"))
+                    Text(camera.multiCount > 1 ? "MULTI" : kindName(shotKind))
                         .font(.system(size: 11, weight: .semibold)).tracking(1.5)
-                        .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.text)
-                    Text(camera.rawMode == .proRAW ? "48 MP" : "12 MP")
+                        .foregroundStyle(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.text)
+                    Text(CaptureResolution.text(camera.multiCount > 1 ? heicOut : res.framed(shotKind)))
                         .font(.system(size: 11)).tracking(0.9)
                         .foregroundStyle(Theme.secondary)
                 }
@@ -369,8 +418,13 @@ private struct TopBar: View {
                 Picker("Save", selection: $camera.saveMode) {
                     ForEach(SaveMode.allCases) { Text($0.rawValue).tag($0) }
                 }
-                Picker("HEIC size", selection: $camera.heicSize) {
-                    ForEach(HeicSize.allCases) { Text("HEIC \($0.rawValue)").tag($0) }
+                // Only the sizes this camera can really give (ShaiCam never upscales); a bigger choice
+                // stays remembered for lenses that can.
+                Picker("HEIC size", selection: heicBinding) {
+                    ForEach(heicChoices) { Text("HEIC \($0.rawValue)").tag(Optional($0)) }
+                    if fullShown {
+                        Text("HEIC \(CaptureResolution.text(heicSourceMP)) · full").tag(HeicSize?.none)
+                    }
                 }
             } label: {
                 Text(camera.multiCount > 1 ? "HEIC ONLY" : camera.saveMode.rawValue.uppercased())
