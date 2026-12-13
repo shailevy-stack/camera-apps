@@ -262,7 +262,7 @@ final class FrameStack {
         self.mode = mode
         self.depth = depth
         self.ev = ev
-        log.add(String(format: "plan  k %.6g  depth %.2f  ev %+.2f  sensor ISO %.0f  t %.6fs  frames %d  interval %.4fs  push %+.2f  floor %.2f  extra %.2f  mode %@",
+        log.add(String(format: "plan  k %.6g  push %.2f  ev %+.2f  sensor ISO %.0f  t %.6fs  frames %d  interval %.4fs  gain %+.2f  floor %.2f  extra %.2f  mode %@",
                        k, depth, ev, plan.iso, plan.duration, plan.frames, plan.interval, plan.push, plan.floorStops, plan.extraPush, mode.rawValue))
     }
 
@@ -447,12 +447,12 @@ final class FrameStack {
 
     var note: String {
         if exposures > 1 {
-            return String(format: "errorcam multiple exposure %d/%d %@ each %@ %d frames span %.3fs depth %.1f ev %+.1f push %+.2f eff ISO %.0f look %@",
+            return String(format: "errorcam multiple exposure %d/%d %@ each %@ %d frames span %.3fs push %.1f ev %+.1f gain %+.2f eff ISO %.0f look %@",
                           exposuresDone, exposures, blend.rawValue,
                           plan.video ? "live-nd" : (plan.frames > 1 ? "confetti" : "single"), plan.frames, plan.span,
                           depth, ev, plan.push, plan.effectiveISO, mode.stock)
         }
-        return String(format: "errorcam depth %.1f ev %+.1f push %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
+        return String(format: "errorcam push %.1f ev %+.1f gain %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
                depth, ev, plan.push, plan.effectiveISO, added, plan.frames, plan.span,
                plan.video ? "live-nd" : (plan.frames > 1 ? "confetti" : "single"), mode.stock)
     }

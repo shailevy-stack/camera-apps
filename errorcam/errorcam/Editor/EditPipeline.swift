@@ -92,8 +92,10 @@ enum EditPipeline {
         let note = exif[kCGImagePropertyExifUserComment as String] as? String ?? ""
         let fromErrorcam = note.hasPrefix("errorcam")
 
+        // The push actually applied: "gain" in notes since 2026-12-13 (where "push" is the PUSH asked for),
+        // "push" in older notes (which called the asked value "depth").
         var push = 0.0
-        if let r = note.range(of: "push ") {
+        if let r = note.range(of: "gain ") ?? (note.contains("depth ") ? note.range(of: "push ") : nil) {
             let tail = note[r.upperBound...].prefix(while: { $0 != " " })
             push = Double(tail) ?? 0
         }
