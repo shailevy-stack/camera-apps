@@ -414,6 +414,13 @@ final class FrameStack {
         do {
             var exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
             exif[kCGImagePropertyExifUserComment as String] = note
+            // LIVE ND is made of video frames, which carry no EXIF: write down what errorcam set on the
+            // camera — the frames' ISO, the whole span as the shutter, the lens — so the readout isn't blank.
+            if plan.video && exif[kCGImagePropertyExifISOSpeedRatings as String] == nil {
+                exif[kCGImagePropertyExifISOSpeedRatings as String] = [Int(plan.iso.rounded())]
+                exif[kCGImagePropertyExifExposureTime as String] = plan.span
+                if let focal { exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] = focal }
+            }
             if crop > 1.001, let focal {
                 exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] = focal
                 exif[kCGImagePropertyExifDigitalZoomRatio as String] = Double(crop)
