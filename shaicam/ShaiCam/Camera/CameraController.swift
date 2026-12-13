@@ -265,7 +265,7 @@ final class CameraController: NSObject, ObservableObject {
         configured = true
         publishResolution()
 
-        // Lens row in 35 mm equivalents: 13 · 24 · 48 (2× crop of the main camera) · 100 · 200 (2× crop of the tele).
+        // Lens row in 35 mm equivalents: 13 · 24 · 48/35 (crops of the main camera, one button) · 100 · 200 (2× crop of the tele).
         let wideFOV = Double(wide.activeFormat.videoFieldOfView)
         var lensList: [Lens] = []
         for d in found {
@@ -277,13 +277,19 @@ final class CameraController: NSObject, ObservableObject {
             case .builtInWideAngleCamera: focal = 24
             default: focal = Int((24 * rel / 5).rounded() * 5)      // tele → 100
             }
-            lensList.append(Lens(id: "\(d.uniqueID)@1", deviceID: d.uniqueID, zoom: 1, focal: focal))
+            lensList.append(Lens(id: "\(d.uniqueID)@1", deviceID: d.uniqueID, zoom: 1, focal: focal,
+                                 slot: "\(d.uniqueID)@1"))
+            // 48 mm and 35 mm: centre crops of the 48 MP main camera, sharing one button (tap again to switch).
             if d.deviceType == .builtInWideAngleCamera, d.activeFormat.videoMaxZoomFactor >= 2, Self.has48MP(d) {
-                lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: 48))
+                let slot = "\(d.uniqueID)@crop"
+                lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: 48, slot: slot))
+                lensList.append(Lens(id: "\(d.uniqueID)@35", deviceID: d.uniqueID, zoom: 35.0 / 24.0, focal: 35,
+                                     slot: slot))
             }
             // 200 mm: the centre 12 MP of the 48 MP telephoto (what the Camera app calls 8×).
             if d.deviceType == .builtInTelephotoCamera, d.activeFormat.videoMaxZoomFactor >= 2, Self.has48MP(d) {
-                lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: focal * 2))
+                lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: focal * 2,
+                                     slot: "\(d.uniqueID)@2"))
             }
         }
         lensList.sort { $0.focal < $1.focal }
@@ -403,8 +409,41 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - Lenses
 
+    /// The lens-row button for a slot: tapping the selected lens switches to the next one in its slot
+    /// (48 ↔ 35); tapping another slot goes to the lens last used there.
+    func tapLensSlot(_ slot: String) {
+        let inSlot = lenses.filter { $0.slot == slot }
+        guard !inSlot.isEmpty else { return }
+        if !isFront, let cur = inSlot.firstIndex(where: { $0.id == currentLensID }) {
+            guard inSlot.count > 1 else { return }
+            selectLens(inSlot[(cur + 1) % inSlot.count].id)
+        } else {
+            let remembered = UserDefaults.standard.string(forKey: "lensInSlot.\(slotKind(slot))")
+            selectLens((inSlot.first(where: { $0.id == remembered }) ?? Self.slotDefault(inSlot)).id)
+        }
+    }
+
+    /// The lens a slot's button shows: the selected one, else the one last used there.
+    func lensShown(inSlot slot: String) -> Lens? {
+        let inSlot = lenses.filter { $0.slot == slot }
+        if !isFront, let cur = inSlot.first(where: { $0.id == currentLensID }) { return cur }
+        let remembered = UserDefaults.standard.string(forKey: "lensInSlot.\(slotKind(slot))")
+        return inSlot.first(where: { $0.id == remembered }) ?? (inSlot.isEmpty ? nil : Self.slotDefault(inSlot))
+    }
+
+    /// A slot starts on its longest focal length (48 before 35).
+    private static func slotDefault(_ inSlot: [Lens]) -> Lens {
+        inSlot.max(by: { $0.focal < $1.focal })!
+    }
+
+    /// Slot names without the camera's ID (device IDs can change between installs).
+    private func slotKind(_ slot: String) -> String { slot.components(separatedBy: "@").last ?? slot }
+
     func selectLens(_ id: String) {
         guard id != currentLensID || isFront else { return }
+        if let lens = lenses.first(where: { $0.id == id }) {
+            UserDefaults.standard.set(id, forKey: "lensInSlot.\(slotKind(lens.slot))")
+        }
         currentLensID = id
         lastBackLensID = id
         if isFront { isFront = false; refreshMatch() }

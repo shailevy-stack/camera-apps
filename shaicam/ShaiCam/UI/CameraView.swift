@@ -343,23 +343,21 @@ private struct TopBar: View {
     private var shotKind: CaptureResolution.Kind { res.kind(for: camera.rawMode) }
 
     private func kindName(_ k: CaptureResolution.Kind) -> String {
-        switch k { case .proRAW: "PRORAW"; case .sensorRAW: "RAW"; case .heic: "HEIC" }
+        switch k { case .proRAW: "PRORAW"; case .sensorRAW: "SENSOR RAW"; case .heic: "HEIC" }
     }
 
-    /// Menu entry for a RAW format, as the selected camera really does it.
-    private func formatLabel(_ mode: RawMode) -> String {
-        let k = res.kind(for: mode)
+    /// Source menu entry: the format and the whole sensor's size on this camera — no lens talk.
+    private func sourceLabel(_ mode: RawMode) -> String {
         let name = mode == .proRAW ? "ProRAW" : "Sensor RAW"
         let wanted: CaptureResolution.Kind = mode == .proRAW ? .proRAW : .sensorRAW
-        guard k == wanted else {
-            // Not on this camera: say what the shot becomes instead.
-            let instead = k == .sensorRAW ? "sensor RAW" : "HEIC"
-            return "\(name) · not on this camera → \(instead) \(CaptureResolution.text(res.framed(k)))"
-        }
-        var t = "\(name) · \(CaptureResolution.text(res.framed(k)))"
-        if res.zoom > 1.001 { t += " crop of \(CaptureResolution.text(res.wholeSensor(k)))" }
-        if mode == .bayer { t += " · single frame" }   // one honest exposure: motion, flash, speed
-        return t
+        guard res.kind(for: mode) == wanted else { return "\(name) · not on this camera" }
+        return "\(name) · \(CaptureResolution.text(res.wholeSensor(wanted)))"
+    }
+
+    /// Destination entries: what each save choice really gives with this source, lens and crop.
+    private func saveLabel(_ m: SaveMode) -> String {
+        if shotKind == .heic && m != .gradedOnly { return "\(m.rawValue) · no RAW on this camera" }
+        return m.rawValue
     }
 
     private var heicSourceMP: Double {
@@ -369,8 +367,6 @@ private struct TopBar: View {
     private var heicChoices: [HeicSize] {
         HeicSize.allCases.filter { $0.megapixels <= heicSourceMP * 1.05 }
     }
-    /// The HEIC really saved: the chosen size, or the camera's full size when that's smaller.
-    private var heicOut: Double { min(camera.heicSize.megapixels, heicSourceMP) }
     /// A "full" row when the camera's own size is clearly bigger than the largest fixed size it can give.
     private var fullShown: Bool {
         heicChoices.last.map { $0.megapixels < heicSourceMP * 0.95 } ?? true
@@ -391,32 +387,28 @@ private struct TopBar: View {
     var body: some View {
         HStack(spacing: 12) {
             Menu {
-                Picker("RAW format", selection: $camera.rawMode) {
+                Picker("Source", selection: $camera.rawMode) {
                     if camera.proRAWSupported {
-                        Text(formatLabel(.proRAW)).tag(RawMode.proRAW)
+                        Text(sourceLabel(.proRAW)).tag(RawMode.proRAW)
                     }
-                    Text(formatLabel(.bayer)).tag(RawMode.bayer)
+                    Text(sourceLabel(.bayer)).tag(RawMode.bayer)
                 }
             } label: {
-                // A multiple exposure is baked into the HEIC: no RAW is kept, so don't say RAW.
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(camera.multiCount > 1 ? "MULTI" : kindName(shotKind))
-                        .font(.system(size: 11, weight: .semibold)).tracking(1.5)
-                        .foregroundStyle(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.text)
-                    Text(CaptureResolution.text(camera.multiCount > 1 ? heicOut : res.framed(shotKind)))
-                        .font(.system(size: 11)).tracking(0.9)
-                        .foregroundStyle(Theme.secondary)
-                }
-                .lineLimit(1)
-                .fixedSize()                       // one line, always (narrow screens: Display Zoom, mini)
-                .frame(height: 44)
+                // The source only: ProRAW or Sensor RAW (HEIC when this camera has no RAW); sizes are in
+                // the menu and flash up on a lens change. A multiple exposure is baked into the HEIC.
+                Text(camera.multiCount > 1 ? "MULTI" : kindName(shotKind))
+                    .font(.system(size: 11, weight: .semibold)).tracking(1.5)
+                    .foregroundStyle(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.text)
+                    .lineLimit(1)
+                    .fixedSize()                   // one line, always (narrow screens: Display Zoom, mini)
+                    .frame(height: 44)
             }
 
             Rectangle().fill(Theme.border).frame(width: 1, height: 12)
 
             Menu {
                 Picker("Save", selection: $camera.saveMode) {
-                    ForEach(SaveMode.allCases) { Text($0.rawValue).tag($0) }
+                    ForEach(SaveMode.allCases) { Text(saveLabel($0)).tag($0) }
                 }
                 // Only the sizes this camera can really give (ShaiCam never upscales); a bigger choice
                 // stays remembered for lenses that can.
@@ -427,9 +419,10 @@ private struct TopBar: View {
                     }
                 }
             } label: {
-                Text(camera.multiCount > 1 ? "HEIC ONLY" : camera.saveMode.rawValue.uppercased())
+                // What really gets saved: no RAW on this camera (or MULTI) means HEIC only.
+                Text(camera.multiCount > 1 || shotKind == .heic ? "HEIC ONLY" : camera.saveMode.rawValue.uppercased())
                     .font(.system(size: 11)).tracking(0.9)
-                    .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.secondary)
+                    .foregroundStyle(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.secondary)
                     .lineLimit(1)
                     .fixedSize()
                     .frame(height: 44)
@@ -694,28 +687,68 @@ private struct ParamDial: View {
 
 private struct LensRow: View {
     @EnvironmentObject private var camera: CameraController
+    /// The megapixels the newly chosen lens gives, shown for 2 s after a lens change.
+    @State private var showMP = false
+    @State private var hideTask: DispatchWorkItem?
+
+    /// One button per slot, in focal order (48 and 35 share one).
+    private var slots: [String] {
+        var seen = Set<String>(), out: [String] = []
+        for l in camera.lenses where seen.insert(l.slot).inserted { out.append(l.slot) }
+        return out
+    }
+
+    private var mpText: String {
+        let res = camera.resolution
+        return CaptureResolution.text(res.framed(res.kind(for: camera.rawMode)))
+    }
 
     var body: some View {
         HStack(spacing: 10) {
-            ForEach(camera.lenses) { lens in
-                let selected = lens.id == camera.currentLensID
-                Button { camera.selectLens(lens.id) } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 1) {
-                        Text("\(lens.focal)")
-                            .font(.system(size: 14, weight: selected ? .medium : .regular).monospacedDigit())
-                        if selected {
-                            Text("MM").font(.system(size: 8, weight: .semibold)).tracking(0.8)
+            ForEach(slots, id: \.self) { slot in
+                if let lens = camera.lensShown(inSlot: slot) {
+                    let selected = lens.id == camera.currentLensID && !camera.isFront
+                    Button { camera.tapLensSlot(slot) } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 1) {
+                            Text("\(lens.focal)")
+                                .font(.system(size: 14, weight: selected ? .medium : .regular).monospacedDigit())
+                            if selected {
+                                Text("MM").font(.system(size: 8, weight: .semibold)).tracking(0.8)
+                            }
                         }
+                        .foregroundStyle(selected ? Theme.text : Theme.secondary)
+                        .frame(minWidth: 46, minHeight: 36)
                     }
-                    .foregroundStyle(selected ? Theme.text : Theme.secondary)
-                    .frame(minWidth: 46, minHeight: 36)
+                    .buttonStyle(BareButtonStyle())
+                    .accessibilityLabel("\(lens.focal) millimetre")
                 }
-                .buttonStyle(BareButtonStyle())
-                .accessibilityLabel("\(lens.focal) millimetre")
             }
         }
         .padding(.horizontal, 6)
         .background(Color.black.opacity(0.45), in: Capsule())
+        .overlay(alignment: .top) {
+            // Fades in above the lens row on a lens change, out again after 2 s.
+            Text(mpText)
+                .font(.system(size: 12, weight: .medium).monospacedDigit()).tracking(0.9)
+                .foregroundStyle(Theme.text)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(Color.black.opacity(0.55), in: Capsule())
+                .fixedSize()
+                .offset(y: -30)
+                .opacity(showMP ? 1 : 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(!showMP)
+        }
+        .onChange(of: camera.currentLensID) { _, _ in flashMP() }
+        .onChange(of: camera.isFront) { _, _ in flashMP() }
+    }
+
+    private func flashMP() {
+        hideTask?.cancel()
+        withAnimation(.easeOut(duration: 0.15)) { showMP = true }
+        let task = DispatchWorkItem { withAnimation(.easeIn(duration: 0.4)) { showMP = false } }
+        hideTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: task)
     }
 }
 

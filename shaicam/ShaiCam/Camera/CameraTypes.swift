@@ -28,12 +28,16 @@ enum Param: String, CaseIterable, Identifiable {
     }
 }
 
-/// A focal length in the lens row: a physical camera plus an optional crop (2× on the main camera = 48 mm).
+/// A focal length in the lens row: a physical camera plus an optional crop (2× on the main camera = 48 mm,
+/// 35/24 = 35 mm).
 struct Lens: Identifiable, Equatable {
-    let id: String          // "<deviceID>@<zoom>"
+    let id: String          // "<deviceID>@<focal>"
     let deviceID: String    // AVCaptureDevice.uniqueID
-    let zoom: CGFloat       // videoZoomFactor / crop on that camera
-    let focal: Int          // 35 mm equivalent: 13, 24, 48, 100
+    let zoom: CGFloat       // centre crop on that camera
+    let focal: Int          // 35 mm equivalent: 13, 24, 35, 48, 100, 200
+    /// Lenses sharing a slot share one button in the lens row; tapping the selected one switches to the
+    /// next in the slot (48 ↔ 35).
+    var slot: String = ""
 }
 
 /// Output size of the graded HEIC (the DNG is always full size).
