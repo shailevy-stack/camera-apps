@@ -713,7 +713,7 @@ private struct LensRow: View {
             ForEach(slots, id: \.self) { slot in
                 if let lens = camera.lensShown(inSlot: slot) {
                     let selected = lens.id == camera.currentLensID && !camera.isFront
-                    Button { camera.tapLensSlot(slot) } label: {
+                    Button { camera.tapLensSlot(slot); flashMP() } label: {   // MP tag on every tap
                         HStack(alignment: .firstTextBaseline, spacing: 1) {
                             Text("\(lens.focal)")
                                 .font(.system(size: 14, weight: selected ? .medium : .regular).monospacedDigit())
@@ -749,6 +749,7 @@ private struct LensRow: View {
             }
         }
         .padding(.horizontal, 6)
+        .padding(.vertical, 4)                   // headroom over the 48 / 35 dots (Shai, 2026-12-14)
         .background(Color.black.opacity(0.45), in: Capsule())
         .overlay(alignment: .top) {
             // Fades in above the lens row on a lens change, out again after 2 s.
@@ -758,7 +759,7 @@ private struct LensRow: View {
                 .padding(.horizontal, 10).padding(.vertical, 4)
                 .background(Color.black.opacity(0.55), in: Capsule())
                 .fixedSize()
-                .offset(y: -30)
+                .offset(y: -34)
                 .opacity(showMP ? 1 : 0)
                 .allowsHitTesting(false)
                 .accessibilityHidden(!showMP)
