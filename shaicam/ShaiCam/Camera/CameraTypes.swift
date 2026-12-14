@@ -106,6 +106,14 @@ struct CaptureResolution: Equatable {
         return framed(appleLook ? .heic : k)
     }
 
+    /// The HEIC that really comes out: the preferred size when the source allows it, else the largest fixed
+    /// size it does, else the frame's own size (never upscaled).
+    func heicOut(preferred: HeicSize, mode: RawMode, appleLook: Bool) -> Double {
+        let src = heicSource(for: mode, appleLook: appleLook)
+        if preferred.megapixels <= src * 1.05 { return preferred.megapixels }
+        return HeicSize.allCases.last { $0.megapixels <= src * 1.05 }?.megapixels ?? src
+    }
+
     /// "48 MP", "12 MP", "3.0 MP" — whole megapixels rounded down, as Apple counts them (8064 × 6048 = 48.8 → 48).
     static func text(_ mp: Double) -> String {
         mp >= 9.5 ? "\(Int(mp)) MP" : String(format: "%.1f MP", mp)

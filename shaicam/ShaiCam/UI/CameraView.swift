@@ -703,9 +703,11 @@ private struct LensRow: View {
         return out
     }
 
+    /// The print: the HEIC this lens really gives with the chosen source and HEIC size (Shai, 2026-12-14).
     private var mpText: String {
-        let res = camera.resolution
-        return CaptureResolution.text(res.framed(res.kind(for: camera.rawMode)))
+        let mp = camera.resolution.heicOut(preferred: camera.heicSize, mode: camera.rawMode,
+                                           appleLook: camera.baseLook == .apple)
+        return "HEIC " + CaptureResolution.text(mp)
     }
 
     var body: some View {
