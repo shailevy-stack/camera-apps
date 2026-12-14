@@ -38,6 +38,8 @@ struct Lens: Identifiable, Equatable {
     /// Lenses sharing a slot share one button in the lens row; tapping the selected one switches to the
     /// next in the slot (48 ↔ 35).
     var slot: String = ""
+    /// The ultra-wide cropped to the 24 mm view, close focus (Apple's macro): left of 13 in the row.
+    var macro: Bool = false
 }
 
 /// Output size of the graded HEIC (the DNG is always full size).

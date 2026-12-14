@@ -295,13 +295,21 @@ final class CameraController: NSObject, ObservableObject {
                 lensList.append(Lens(id: "\(d.uniqueID)@35", deviceID: d.uniqueID, zoom: 35.0 / 24.0, focal: 35,
                                      slot: slot))
             }
+            // MACRO (Shai, 2026-12-14): like Apple's — the ultra-wide cropped to the 24 mm view (≈1.85×),
+            // focusing close. Only where the ultra-wide has autofocus (13 Pro and later).
+            if d.deviceType == .builtInUltraWideCamera, d.isFocusModeSupported(.continuousAutoFocus),
+               d.minimumFocusDistance > 0, d.minimumFocusDistance < 60, rel > 0 {
+                let crop = min(1 / rel, d.activeFormat.videoMaxZoomFactor)
+                lensList.append(Lens(id: "\(d.uniqueID)@macro", deviceID: d.uniqueID, zoom: crop, focal: 24,
+                                     slot: "\(d.uniqueID)@macro", macro: true))
+            }
             // 200 mm: the centre 12 MP of the 48 MP telephoto (what the Camera app calls 8×).
             if d.deviceType == .builtInTelephotoCamera, d.activeFormat.videoMaxZoomFactor >= 2, Self.has48MP(d) {
                 lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: focal * 2,
                                      slot: "\(d.uniqueID)@2"))
             }
         }
-        lensList.sort { $0.focal < $1.focal }
+        lensList.sort { ($0.macro ? 0 : $0.focal) < ($1.macro ? 0 : $1.focal) }   // MACRO first
         lensTable = Dictionary(uniqueKeysWithValues: lensList.map { ($0.id, $0) })
         let startID = "\(wide.uniqueID)@1"
 
@@ -459,6 +467,11 @@ final class CameraController: NSObject, ObservableObject {
         sessionQueue.async { [self] in
             guard let lens = lensTable[id], let d = devices[lens.deviceID] else { return }
             switchTo(d, zoom: lens.zoom)
+            // MACRO: autofocus prefers close distances, so it doesn't wander to the background.
+            if d.isAutoFocusRangeRestrictionSupported, (try? d.lockForConfiguration()) != nil {
+                d.autoFocusRangeRestriction = lens.macro ? .near : .none
+                d.unlockForConfiguration()
+            }
         }
     }
 

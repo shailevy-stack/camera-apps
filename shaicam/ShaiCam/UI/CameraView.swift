@@ -527,7 +527,7 @@ private struct ViewfinderOverlay: View {
         let heicOnly = kind == .heic || camera.multiCount > 1 || camera.saveMode == .gradedOnly
         let format = heicOnly ? "HEIC" : (camera.saveMode == .rawOnly ? "RAW" : "RAW + HEIC")
         let lens = camera.isFront ? "FRONT"
-            : camera.lenses.first(where: { $0.id == camera.currentLensID }).map { "\($0.focal) MM" } ?? ""
+            : camera.lenses.first(where: { $0.id == camera.currentLensID }).map { $0.macro ? "MACRO" : "\($0.focal) MM" } ?? ""
         let mp = format == "RAW" ? res.framed(kind)
             : res.heicOut(preferred: camera.heicSize, mode: camera.rawMode, appleLook: camera.baseLook == .apple)
         return [format, lens, CaptureResolution.text(mp)].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -763,16 +763,21 @@ private struct LensRow: View {
 
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: slots.count > 5 ? 2 : 10) {          // six buttons with MACRO: tighter, fits 320 pt
             ForEach(slots, id: \.self) { slot in
                 if let lens = camera.lensShown(inSlot: slot) {
                     let selected = lens.id == camera.currentLensID && !camera.isFront
                     Button { camera.tapLensSlot(slot) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 1) {
-                            Text("\(lens.focal)")
-                                .font(.system(size: 14, weight: selected ? .medium : .regular).monospacedDigit())
-                            if selected {
-                                Text("MM").font(.system(size: 8, weight: .semibold)).tracking(0.8)
+                            if lens.macro {
+                                Image(systemName: "camera.macro")
+                                    .font(.system(size: 15, weight: selected ? .semibold : .regular))
+                            } else {
+                                Text("\(lens.focal)")
+                                    .font(.system(size: 14, weight: selected ? .medium : .regular).monospacedDigit())
+                                if selected {
+                                    Text("MM").font(.system(size: 8, weight: .semibold)).tracking(0.8)
+                                }
                             }
                         }
                         .foregroundStyle(selected ? Theme.text : Theme.secondary)
@@ -797,7 +802,7 @@ private struct LensRow: View {
                         }
                     }
                     .buttonStyle(BareButtonStyle())
-                    .accessibilityLabel("\(lens.focal) millimetre")
+                    .accessibilityLabel(lens.macro ? "Macro" : "\(lens.focal) millimetre")
                     .accessibilityHint(camera.lenses.filter { $0.slot == slot }.count > 1 ? "Tap again to switch" : "")
                 }
             }
