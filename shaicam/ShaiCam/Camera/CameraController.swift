@@ -1000,10 +1000,24 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - Capture
 
-    /// Double-tap on the viewfinder (Shai, 2026-12-14): focus there, everything back to AUTO (ISO, shutter,
-    /// WB, focus, EV), then one RAW + HEIC shot — whatever the save setting and MULTI say. Waits up to
-    /// ~1.2 s for focus and exposure to settle on the new spot.
+    /// Double-tap on the viewfinder (Shai, 2026-12-14): focus there, everything AUTO (ISO, shutter, WB,
+    /// focus, EV), one RAW + HEIC shot — whatever the save setting and MULTI say — then every setting back
+    /// as it was: a bypass, not a change. Waits up to ~1.2 s for focus and exposure to settle on the spot.
     func quickShot(atPortraitPoint p: CGPoint) {
+        let before: [(Param, Bool, Double)] = Param.allCases.map { param in
+            let value: Double = switch param {
+            case .iso: Double(iso)
+            case .shutter: shutter
+            case .wb: Double(temperature)
+            case .focus: Double(lensPosition)
+            case .ev: Double(evBias)
+            }
+            return (param, isAuto(param), value)
+        }
+        restoreAfterQuickShot = { [weak self] in
+            guard let self else { return }
+            for (param, auto, value) in before { auto ? self.setAuto(param) : self.setManual(param, value: value) }
+        }
         for param in Param.allCases { setAuto(param) }
         focusAndExpose(atPortraitPoint: p)
         let started = Date()
@@ -1011,11 +1025,22 @@ final class CameraController: NSObject, ObservableObject {
             sessionQueue.asyncAfter(deadline: .now() + 0.15) { [self] in
                 let busy = device.map { $0.isAdjustingFocus || $0.isAdjustingExposure || $0.isAdjustingWhiteBalance } ?? false
                 if busy && Date().timeIntervalSince(started) < 1.2 { waitThenShoot(); return }
-                DispatchQueue.main.async { self.capture(saveOverride: .rawPlusGraded, single: true) }
+                DispatchQueue.main.async {
+                    self.capture(saveOverride: .rawPlusGraded, single: true)
+                    // Back to the settings as they were, once the frame is taken (auto shutters indoors
+                    // rarely pass 1/4 s; 1 s leaves room).
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        self.restoreAfterQuickShot?()
+                        self.restoreAfterQuickShot = nil
+                    }
+                }
             }
         }
         waitThenShoot()
     }
+
+    /// main: puts the settings back after a double-tap shot.
+    private var restoreAfterQuickShot: (() -> Void)?
 
     func capture(saveOverride: SaveMode? = nil, single: Bool = false) {
         if multiCount > 1 && !single {
