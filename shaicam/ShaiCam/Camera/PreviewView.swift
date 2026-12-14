@@ -75,8 +75,8 @@ struct PreviewView: UIViewRepresentable {
     let renderer: PreviewRenderer
     /// (point in portrait image coords 0...1 top-left, point in view coords)
     let onTap: (CGPoint, CGPoint) -> Void
-    /// Vertical drag: (began?, ended?, translation in points; up = negative)
-    var onPan: (Bool, Bool, CGFloat) -> Void = { _, _, _ in }
+    /// Drag: (began?, ended?, translation in points; up = negative y, right = positive x)
+    var onPan: (Bool, Bool, CGSize) -> Void = { _, _, _ in }
     /// Height of the band at the bottom reserved for the lens row / dial: no focus or EV there.
     var blockedBottom: CGFloat = 0
 
@@ -109,7 +109,7 @@ struct PreviewView: UIViewRepresentable {
     final class Coordinator: NSObject {
         let renderer: PreviewRenderer
         var onTap: (CGPoint, CGPoint) -> Void
-        var onPan: (Bool, Bool, CGFloat) -> Void
+        var onPan: (Bool, Bool, CGSize) -> Void
         var blockedBottom: CGFloat = 0
         private var panIgnored = false
 
@@ -119,14 +119,15 @@ struct PreviewView: UIViewRepresentable {
         }
 
         init(renderer: PreviewRenderer, onTap: @escaping (CGPoint, CGPoint) -> Void,
-             onPan: @escaping (Bool, Bool, CGFloat) -> Void) {
+             onPan: @escaping (Bool, Bool, CGSize) -> Void) {
             self.renderer = renderer
             self.onTap = onTap
             self.onPan = onPan
         }
 
         @objc func panned(_ gesture: UIPanGestureRecognizer) {
-            let dy = gesture.translation(in: gesture.view).y
+            let tr = gesture.translation(in: gesture.view)
+            let dy = CGSize(width: tr.x, height: tr.y)
             switch gesture.state {
             case .began:
                 panIgnored = inBlockedBand(gesture)

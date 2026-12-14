@@ -22,6 +22,10 @@ struct CameraView: View {
     @State private var askStopFree = false
     @State private var focusMark: CGPoint?
     @State private var evDragStart: Float?
+    /// Horizontal drag: white balance (Shai, 2026-12-14), like the WB control — from AUTO it starts at the
+    /// auto value and goes manual. One axis per drag, decided by the first 8 pt of movement.
+    @State private var wbDragStart: Float?
+    @State private var dragDecided = false
     @State private var markTick = 0
     @AppStorage("showGrid") private var showGrid = true
 
@@ -38,19 +42,37 @@ struct CameraView: View {
                         camera.focusAndExpose(atPortraitPoint: imagePoint)
                         focusMark = viewPoint
                         markTick += 1
-                    }, onPan: { began, ended, dy in
-                        // Drag up = brighter: 120 pt per stop, in 0.1 steps.
-                        if began { evDragStart = camera.evBias }
+                    }, onPan: { began, ended, t in
+                        if began { dragDecided = false; evDragStart = nil; wbDragStart = nil }
+                        if !dragDecided, max(abs(t.width), abs(t.height)) > 8 {
+                            dragDecided = true
+                            if abs(t.height) >= abs(t.width) { evDragStart = camera.evBias }
+                            else { wbDragStart = camera.temperature }
+                        }
                         if let start = evDragStart {
-                            let ev = ((start - Float(dy) / 120) * 10).rounded() / 10
+                            // Drag up = brighter: 120 pt per stop, in 0.1 steps.
+                            let ev = ((start - Float(t.height) / 120) * 10).rounded() / 10
                             camera.setManual(.ev, value: Double(ev))
                             markTick += 1
                         }
-                        if ended { evDragStart = nil }
+                        if let start = wbDragStart {
+                            // Drag right = warmer: 10 K per pt, in the WB control's 50 K steps.
+                            let k = ((Double(start) + Double(t.width) * 10) / 50).rounded() * 50
+                            camera.setManual(.wb, value: k)
+                        }
+                        if ended { evDragStart = nil; wbDragStart = nil; dragDecided = false }
                     }, blockedBottom: activeParam != nil ? 88 : (camera.isFront ? 0 : 64))
                     ViewfinderOverlay(showGrid: showGrid,
                                       lutName: lookName)
                         .allowsHitTesting(false)
+                    if wbDragStart != nil {
+                        Text("\(Int((camera.temperature / 50).rounded()) * 50)K")
+                            .font(.system(size: 15, weight: .medium).monospacedDigit())
+                            .foregroundStyle(Theme.text)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                            .allowsHitTesting(false)
+                    }
                     if focusMark != nil || evDragStart != nil {
                         GeometryReader { geo in
                             let p = focusMark ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
@@ -488,6 +510,28 @@ private struct ViewfinderOverlay: View {
     let showGrid: Bool
     let lutName: String?
 
+    /// "RAW + HEIC · 24 MM · 48 MP": what gets saved, the lens, and the HEIC's real size (the RAW's when
+    /// only RAW is saved). A camera without RAW, or MULTI, saves HEIC only.
+    private var outputLine: String {
+        let res = camera.resolution
+        let kind = res.kind(for: camera.rawMode)
+        let heicOnly = kind == .heic || camera.multiCount > 1 || camera.saveMode == .gradedOnly
+        let format = heicOnly ? "HEIC" : (camera.saveMode == .rawOnly ? "RAW" : "RAW + HEIC")
+        let lens = camera.isFront ? "FRONT"
+            : camera.lenses.first(where: { $0.id == camera.currentLensID }).map { "\($0.focal) MM" } ?? ""
+        let mp = format == "RAW" ? res.framed(kind)
+            : res.heicOut(preferred: camera.heicSize, mode: camera.rawMode, appleLook: camera.baseLook == .apple)
+        return [format, lens, CaptureResolution.text(mp)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// MULTI and FLASH, when on — orange, their own line.
+    private var modeLine: String {
+        var parts: [String] = []
+        if camera.multiCount > 1 { parts.append("MULTI ×\(camera.multiCount)") }
+        if camera.flashOn && !camera.isFront { parts.append("FLASH") }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -506,9 +550,16 @@ private struct ViewfinderOverlay: View {
                 VStack {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 10) {
-                            CapsLabel(text: lutName.map { "LIVE · \($0.uppercased())" } ?? "LIVE",
-                                      color: Theme.text.opacity(0.85), size: 10)
-                                .shadow(color: .black.opacity(0.4), radius: 2)
+                            VStack(alignment: .leading, spacing: 5) {
+                                CapsLabel(text: lutName.map { "LIVE · \($0.uppercased())" } ?? "LIVE",
+                                          color: Theme.text.opacity(0.85), size: 10)
+                                // What comes out (Shai, 2026-12-14): format · lens · the print's size.
+                                CapsLabel(text: outputLine, color: Theme.text.opacity(0.85), size: 10)
+                                if !modeLine.isEmpty {
+                                    CapsLabel(text: modeLine, color: Theme.accent, size: 10)
+                                }
+                            }
+                            .shadow(color: .black.opacity(0.4), radius: 2)
                             if !(camera.isoAuto && camera.shutterAuto) {
                                 ExposureMeter(offset: camera.meterOffset)
                             }
@@ -692,9 +743,6 @@ private struct ParamDial: View {
 
 private struct LensRow: View {
     @EnvironmentObject private var camera: CameraController
-    /// The megapixels the newly chosen lens gives, shown for 2 s after a lens change.
-    @State private var showMP = false
-    @State private var hideTask: DispatchWorkItem?
 
     /// One button per slot, in focal order (48 and 35 share one).
     private var slots: [String] {
@@ -703,19 +751,13 @@ private struct LensRow: View {
         return out
     }
 
-    /// The print: the HEIC this lens really gives with the chosen source and HEIC size (Shai, 2026-12-14).
-    private var mpText: String {
-        let mp = camera.resolution.heicOut(preferred: camera.heicSize, mode: camera.rawMode,
-                                           appleLook: camera.baseLook == .apple)
-        return "HEIC " + CaptureResolution.text(mp)
-    }
 
     var body: some View {
         HStack(spacing: 10) {
             ForEach(slots, id: \.self) { slot in
                 if let lens = camera.lensShown(inSlot: slot) {
                     let selected = lens.id == camera.currentLensID && !camera.isFront
-                    Button { camera.tapLensSlot(slot); flashMP() } label: {   // MP tag on every tap
+                    Button { camera.tapLensSlot(slot) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 1) {
                             Text("\(lens.focal)")
                                 .font(.system(size: 14, weight: selected ? .medium : .regular).monospacedDigit())
@@ -753,29 +795,6 @@ private struct LensRow: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 4)                   // headroom over the 48 / 35 dots (Shai, 2026-12-14)
         .background(Color.black.opacity(0.45), in: Capsule())
-        .overlay(alignment: .top) {
-            // Fades in above the lens row on a lens change, out again after 2 s.
-            Text(mpText)
-                .font(.system(size: 12, weight: .medium).monospacedDigit()).tracking(0.9)
-                .foregroundStyle(Theme.text)
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(Color.black.opacity(0.55), in: Capsule())
-                .fixedSize()
-                .offset(y: -34)
-                .opacity(showMP ? 1 : 0)
-                .allowsHitTesting(false)
-                .accessibilityHidden(!showMP)
-        }
-        .onChange(of: camera.currentLensID) { _, _ in flashMP() }
-        .onChange(of: camera.isFront) { _, _ in flashMP() }
-    }
-
-    private func flashMP() {
-        hideTask?.cancel()
-        withAnimation(.easeOut(duration: 0.15)) { showMP = true }
-        let task = DispatchWorkItem { withAnimation(.easeIn(duration: 0.4)) { showMP = false } }
-        hideTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: task)
     }
 }
 
