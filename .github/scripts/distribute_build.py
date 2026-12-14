@@ -10,7 +10,15 @@ API = "https://api.appstoreconnect.apple.com/v1"
 KEY_ID, ISSUER = os.environ["ASC_KEY_ID"].strip(), os.environ["ASC_ISSUER_ID"].strip()
 KEY = open(os.environ["KEY_PATH"]).read()
 BUNDLE, BUILD = os.environ["BUNDLE_ID"], os.environ["BUILD_NUMBER"]
-WHATS_NEW = (os.environ.get("WHATS_NEW") or "").strip()[:3900] or "New build. Shoot anything and tell me what works and what doesn't."
+def plain(text):
+    """App Store Connect rejects some symbols in "What to Test" (it refused ✓): keep letters, digits and
+    ordinary punctuation, spell out a few common symbols, drop the rest."""
+    for a, b in {"→": "->", "←": "<-", "✓": "", "✕": "x", "●": "", "•": "-", "×": "x", "±": "+/-", "≥": ">=", "≤": "<="}.items():
+        text = text.replace(a, b)
+    keep = set("—–‘’“”…·°")
+    return "".join(c for c in text if ord(c) < 0x2000 or c in keep)
+
+WHATS_NEW = plain((os.environ.get("WHATS_NEW") or "").strip())[:3900] or "New build. Shoot anything and tell me what works and what doesn't."
 GROUP = "Testers"
 WAIT_MINUTES = 40
 
