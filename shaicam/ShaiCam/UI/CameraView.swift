@@ -42,6 +42,11 @@ struct CameraView: View {
                         camera.focusAndExpose(atPortraitPoint: imagePoint)
                         focusMark = viewPoint
                         markTick += 1
+                    }, onDoubleTap: { imagePoint, viewPoint in
+                        // Focus there, all AUTO, one RAW + HEIC shot (Shai, 2026-12-14).
+                        camera.quickShot(atPortraitPoint: imagePoint)
+                        focusMark = viewPoint
+                        markTick += 1
                     }, onPan: { began, ended, t in
                         if began { dragDecided = false; evDragStart = nil; wbDragStart = nil }
                         if !dragDecided, max(abs(t.width), abs(t.height)) > 8 {
@@ -416,6 +421,10 @@ private struct TopBar: View {
                     .lineLimit(1)
                     .fixedSize()                   // one line, always (narrow screens: Display Zoom, mini)
                     .frame(height: 44)
+            } primaryAction: {
+                // A tap toggles ProRAW / Sensor RAW (Shai, 2026-12-14); a long press opens the menu.
+                guard camera.proRAWSupported else { return }
+                camera.rawMode = camera.rawMode == .proRAW ? .bayer : .proRAW
             }
 
             Rectangle().fill(Theme.border).frame(width: 1, height: 12)

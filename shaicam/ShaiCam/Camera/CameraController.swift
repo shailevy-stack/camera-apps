@@ -1000,12 +1000,29 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - Capture
 
-    func capture() {
-        if multiCount > 1 {
+    /// Double-tap on the viewfinder (Shai, 2026-12-14): focus there, everything back to AUTO (ISO, shutter,
+    /// WB, focus, EV), then one RAW + HEIC shot — whatever the save setting and MULTI say. Waits up to
+    /// ~1.2 s for focus and exposure to settle on the new spot.
+    func quickShot(atPortraitPoint p: CGPoint) {
+        for param in Param.allCases { setAuto(param) }
+        focusAndExpose(atPortraitPoint: p)
+        let started = Date()
+        func waitThenShoot() {
+            sessionQueue.asyncAfter(deadline: .now() + 0.15) { [self] in
+                let busy = device.map { $0.isAdjustingFocus || $0.isAdjustingExposure || $0.isAdjustingWhiteBalance } ?? false
+                if busy && Date().timeIntervalSince(started) < 1.2 { waitThenShoot(); return }
+                DispatchQueue.main.async { self.capture(saveOverride: .rawPlusGraded, single: true) }
+            }
+        }
+        waitThenShoot()
+    }
+
+    func capture(saveOverride: SaveMode? = nil, single: Bool = false) {
+        if multiCount > 1 && !single {
             if multiIsFree { captureFree() } else { captureMulti() }
             return
         }
-        let chosenMode = rawMode, chosenSave = saveMode, chosenLook = baseLook, grade = grade, angle = captureAngle
+        let chosenMode = rawMode, chosenSave = saveOverride ?? saveMode, chosenLook = baseLook, grade = grade, angle = captureAngle
         let recipe = self.look
         let zoom = currentZoom
         let heic = heicSize

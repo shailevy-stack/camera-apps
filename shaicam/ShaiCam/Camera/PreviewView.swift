@@ -75,12 +75,14 @@ struct PreviewView: UIViewRepresentable {
     let renderer: PreviewRenderer
     /// (point in portrait image coords 0...1 top-left, point in view coords)
     let onTap: (CGPoint, CGPoint) -> Void
+    /// Double tap: same points as onTap. A single tap waits for the double tap to fail (~0.25 s).
+    var onDoubleTap: (CGPoint, CGPoint) -> Void = { _, _ in }
     /// Drag: (began?, ended?, translation in points; up = negative y, right = positive x)
     var onPan: (Bool, Bool, CGSize) -> Void = { _, _, _ in }
     /// Height of the band at the bottom reserved for the lens row / dial: no focus or EV there.
     var blockedBottom: CGFloat = 0
 
-    func makeCoordinator() -> Coordinator { Coordinator(renderer: renderer, onTap: onTap, onPan: onPan) }
+    func makeCoordinator() -> Coordinator { Coordinator(renderer: renderer, onTap: onTap, onDoubleTap: onDoubleTap, onPan: onPan) }
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView(frame: .zero, device: renderer.device)
@@ -92,7 +94,11 @@ struct PreviewView: UIViewRepresentable {
         view.autoResizeDrawable = true
         (view.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
         view.delegate = renderer
+        let double = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:)))
+        double.numberOfTapsRequired = 2
+        view.addGestureRecognizer(double)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
+        tap.require(toFail: double)
         view.addGestureRecognizer(tap)
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.panned(_:)))
         pan.maximumNumberOfTouches = 1
@@ -102,6 +108,7 @@ struct PreviewView: UIViewRepresentable {
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.onTap = onTap
+        context.coordinator.onDoubleTap = onDoubleTap
         context.coordinator.onPan = onPan
         context.coordinator.blockedBottom = blockedBottom
     }
@@ -109,6 +116,7 @@ struct PreviewView: UIViewRepresentable {
     final class Coordinator: NSObject {
         let renderer: PreviewRenderer
         var onTap: (CGPoint, CGPoint) -> Void
+        var onDoubleTap: (CGPoint, CGPoint) -> Void
         var onPan: (Bool, Bool, CGSize) -> Void
         var blockedBottom: CGFloat = 0
         private var panIgnored = false
@@ -119,9 +127,11 @@ struct PreviewView: UIViewRepresentable {
         }
 
         init(renderer: PreviewRenderer, onTap: @escaping (CGPoint, CGPoint) -> Void,
+             onDoubleTap: @escaping (CGPoint, CGPoint) -> Void,
              onPan: @escaping (Bool, Bool, CGSize) -> Void) {
             self.renderer = renderer
             self.onTap = onTap
+            self.onDoubleTap = onDoubleTap
             self.onPan = onPan
         }
 
@@ -140,7 +150,10 @@ struct PreviewView: UIViewRepresentable {
             }
         }
 
-        @objc func tapped(_ gesture: UITapGestureRecognizer) {
+        @objc func tapped(_ gesture: UITapGestureRecognizer) { handleTap(gesture, double: false) }
+        @objc func doubleTapped(_ gesture: UITapGestureRecognizer) { handleTap(gesture, double: true) }
+
+        private func handleTap(_ gesture: UITapGestureRecognizer, double: Bool) {
             guard let view = gesture.view as? MTKView, !inBlockedBand(gesture) else { return }
             let p = gesture.location(in: view)
             let scale = view.contentScaleFactor
@@ -151,7 +164,7 @@ struct PreviewView: UIViewRepresentable {
             let u = (px - rect.minX) / rect.width
             let v = (rect.maxY - py) / rect.height                 // top-left origin
             guard (0...1).contains(u), (0...1).contains(v) else { return }
-            onTap(CGPoint(x: u, y: v), p)
+            if double { onDoubleTap(CGPoint(x: u, y: v), p) } else { onTap(CGPoint(x: u, y: v), p) }
         }
     }
 }
