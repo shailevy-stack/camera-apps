@@ -350,12 +350,12 @@ private struct TopBar: View {
         switch k { case .proRAW: "PRORAW"; case .sensorRAW: "SENSOR RAW"; case .heic: "HEIC" }
     }
 
-    /// Source menu entry: the format and the whole sensor's size on this camera — no lens talk.
+    /// Source menu entry: the format and the size it works from — the main camera's whole sensor,
+    /// always the same, whatever lens or crop is selected (Shai, 2026-12-14).
     private func sourceLabel(_ mode: RawMode) -> String {
-        let name = mode == .proRAW ? "ProRAW" : "Sensor RAW"
-        let wanted: CaptureResolution.Kind = mode == .proRAW ? .proRAW : .sensorRAW
-        guard res.kind(for: mode) == wanted else { return "\(name) · not on this camera" }
-        return "\(name) · \(CaptureResolution.text(res.wholeSensor(wanted)))"
+        mode == .proRAW
+            ? "ProRAW · \(CaptureResolution.text(res.sourceProRAW))"
+            : "Sensor RAW · \(CaptureResolution.text(res.sourceSensorRAW))"
     }
 
     /// Destination entries: what each save choice really gives with this source, lens and crop.

@@ -64,6 +64,11 @@ struct CaptureResolution: Equatable {
     var processed: Double = 12
     /// 2 on the 48 / 200 mm crops: the frame is a quarter of the sensor.
     var zoom: Double = 1
+    /// The source menu's sizes: this iPhone's main camera, whole sensor, fixed — not the selected lens,
+    /// its crop or the size a past shot came out at (Shai, 2026-12-14: always "ProRAW · 48 MP",
+    /// "Sensor RAW · 12 MP" on his phone).
+    var sourceProRAW: Double = 48
+    var sourceSensorRAW: Double = 12
 
     enum Kind { case proRAW, sensorRAW, heic }
 

@@ -504,6 +504,17 @@ final class CameraController: NSObject, ObservableObject {
         Double(d.width) * Double(d.height) / 1_000_000
     }
 
+    /// The main (24 mm) camera's whole sensor, read once from the hardware: its largest photo size is what
+    /// ProRAW gives, its smallest (default) what sensor RAW gives. For the source menu only.
+    private static let mainCameraMP: (pro: Double, sensor: Double) = {
+        guard let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            return (12, 12)
+        }
+        let sizes = wide.activeFormat.supportedMaxPhotoDimensions.map(megapixels)
+        let bigOnAnyFormat = wide.formats.flatMap { $0.supportedMaxPhotoDimensions }.map(megapixels).max()
+        return (max(sizes.max() ?? 12, bigOnAnyFormat ?? 12), sizes.min() ?? 12)
+    }()
+
     /// sessionQueue: read what the selected camera can really do, from the hardware (never the model name).
     private func publishResolution() {
         guard let d = device else { return }
@@ -521,7 +532,9 @@ final class CameraController: NSObject, ObservableObject {
             proRAW: hasPro ? (measuredMP["\(id)|\(RawMode.proRAW.rawValue)"] ?? largest) : nil,
             sensorRAW: hasBayer ? (measuredMP["\(id)|\(RawMode.bayer.rawValue)"] ?? smallest) : nil,
             processed: measuredMP["\(id)|processed"] ?? largest,
-            zoom: Double(currentZoom))
+            zoom: Double(currentZoom),
+            sourceProRAW: Self.mainCameraMP.pro,
+            sourceSensorRAW: Self.mainCameraMP.sensor)
         DispatchQueue.main.async { if self.resolution != res { self.resolution = res } }
     }
 
