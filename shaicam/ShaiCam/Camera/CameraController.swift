@@ -20,6 +20,15 @@ final class CameraController: NSObject, ObservableObject {
     @Published private(set) var shutterAuto = true
     @Published private(set) var wbAuto = true
     @Published private(set) var focusAuto = true
+    /// Face detection (settings menu, Shai, 2026-12-14): a face anywhere in the frame drives focus and
+    /// exposure; a tap still sets the spot. On by default (it was iOS's own default before).
+    @Published var faceDetection: Bool = UserDefaults.standard.object(forKey: "faceDetection") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(faceDetection, forKey: "faceDetection")
+            let on = faceDetection
+            sessionQueue.async { self.applyFaceDetection(on) }
+        }
+    }
     @Published private(set) var iso: Float = 100
     @Published private(set) var shutter: Double = 1.0 / 125
     @Published private(set) var temperature: Float = 5500
@@ -336,6 +345,8 @@ final class CameraController: NSObject, ObservableObject {
                 session.addInput(newInput)
                 input = newInput
                 device = newDevice
+                let faces = UserDefaults.standard.object(forKey: "faceDetection") as? Bool ?? true
+                applyFaceDetection(faces)
             }
         } catch {
             DispatchQueue.main.async { self.errorMessage = error.localizedDescription }
@@ -467,6 +478,7 @@ final class CameraController: NSObject, ObservableObject {
         sessionQueue.async { [self] in
             guard let lens = lensTable[id], let d = devices[lens.deviceID] else { return }
             switchTo(d, zoom: lens.zoom)
+            focusOnCentre()                                    // a new lens starts on the centre
             // MACRO: autofocus prefers close distances, so it doesn't wander to the background.
             if d.isAutoFocusRangeRestrictionSupported, (try? d.lockForConfiguration()) != nil {
                 d.autoFocusRangeRestriction = lens.macro ? .near : .none
@@ -489,6 +501,7 @@ final class CameraController: NSObject, ObservableObject {
                 return
             }
             switchTo(d, zoom: 1)
+            focusOnCentre()
         }
     }
 
@@ -752,6 +765,31 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// sessionQueue: face-driven focus and exposure on or off, decided by the app, not by iOS.
+    private func applyFaceDetection(_ on: Bool) {
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        defer { d.unlockForConfiguration() }
+        d.automaticallyAdjustsFaceDrivenAutoFocusEnabled = false
+        d.isFaceDrivenAutoFocusEnabled = on
+        d.automaticallyAdjustsFaceDrivenAutoExposureEnabled = false
+        d.isFaceDrivenAutoExposureEnabled = on
+    }
+
+    /// sessionQueue: focus and exposure back on the centre, continuous (lens switch, startup).
+    private func focusOnCentre() {
+        guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
+        defer { d.unlockForConfiguration() }
+        d.isSubjectAreaChangeMonitoringEnabled = false
+        if manual.focusAuto, d.isFocusModeSupported(.continuousAutoFocus) {
+            if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+            d.focusMode = .continuousAutoFocus
+        }
+        if manual.isoAuto && manual.shutterAuto, d.isExposurePointOfInterestSupported {
+            d.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            d.exposureMode = .continuousAutoExposure
+        }
+    }
+
     /// Tap on the preview: point in portrait image coordinates, 0...1, top-left origin.
     func focusAndExpose(atPortraitPoint p: CGPoint) {
         // To sensor (landscape) coordinates; the selfie preview is mirrored.
@@ -761,10 +799,12 @@ final class CameraController: NSObject, ObservableObject {
         sessionQueue.async { [self] in
             guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
             defer { d.unlockForConfiguration() }
-            if manual.focusAuto, d.isFocusPointOfInterestSupported, d.isFocusModeSupported(.autoFocus) {
+            if manual.focusAuto, d.isFocusPointOfInterestSupported, d.isFocusModeSupported(.continuousAutoFocus) {
+                // Continuous on that spot (Shai, 2026-12-14): keeps refocusing there as the distance
+                // changes, until the next tap or a lens switch — no more jumping back to the centre.
                 d.focusPointOfInterest = poi
-                d.focusMode = .autoFocus                       // focus once on that spot…
-                d.isSubjectAreaChangeMonitoringEnabled = true   // …until the scene changes
+                d.focusMode = .continuousAutoFocus
+                d.isSubjectAreaChangeMonitoringEnabled = false
             }
             if manual.isoAuto && manual.shutterAuto, d.isExposurePointOfInterestSupported {
                 d.exposurePointOfInterest = poi

@@ -78,19 +78,15 @@ struct CameraView: View {
                             .background(Color.black.opacity(0.55), in: Capsule())
                             .allowsHitTesting(false)
                     }
-                    if focusMark != nil || evDragStart != nil {
-                        GeometryReader { geo in
-                            let p = focusMark ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
-                            FocusBracket(ev: camera.evBias, showEV: evDragStart != nil || camera.evBias != 0,
-                                         focusing: camera.isFocusing)
-                                .position(p)
-                        }
-                        .allowsHitTesting(false)
-                        .task(id: markTick) {
-                            try? await Task.sleep(for: .seconds(2))
-                            if evDragStart == nil { focusMark = nil }
-                        }
+                    // Always on (Shai, 2026-12-14): where focus really is — the centre until you tap,
+                    // then the tapped spot (continuous there) until the next tap or a lens switch.
+                    GeometryReader { geo in
+                        let p = focusMark ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                        FocusBracket(ev: camera.evBias, showEV: evDragStart != nil || camera.evBias != 0,
+                                     focusing: camera.isFocusing)
+                            .position(p)
                     }
+                    .allowsHitTesting(false)
                     if camera.shutterBlink { Color.black }
                     if showMulti { closeCatcher }               // a tap anywhere else closes MULTI
                     if camera.freeCount > 0 {
@@ -197,6 +193,8 @@ struct CameraView: View {
             }
         }
         .onChange(of: activeParam) { _, p in if p != nil { showStrip = false; showMulti = false } }
+        .onChange(of: camera.currentLensID) { _, _ in focusMark = nil }   // a new lens focuses on the centre
+        .onChange(of: camera.isFront) { _, _ in focusMark = nil }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
@@ -479,6 +477,8 @@ private struct TopBar: View {
                     Label("Look Manager…", systemImage: "square.stack.3d.up")
                 }
                 Toggle("Grid", isOn: $showGrid)
+                // A face anywhere in the frame drives focus and exposure; a tap still sets the spot.
+                Toggle("Face detection", isOn: $camera.faceDetection)
                 // Every Share (library, photo, PROCESS) sends pictures in this format.
                 Picker("Share pictures as", selection: $shareFormat) {
                     Text("JPEG — opens everywhere").tag(EditPipeline.Format.jpeg.rawValue)
