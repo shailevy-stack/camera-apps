@@ -75,7 +75,17 @@ groups = call("GET", f"/apps/{aid}/betaGroups")["data"]
 g = next((x for x in groups if x["attributes"]["name"] == GROUP and not x["attributes"]["isInternalGroup"]), None)
 if not g:
     sys.exit(f"no external group '{GROUP}' — run the 'TestFlight external testing' workflow once first")
-call("POST", f"/betaGroups/{g['id']}/relationships/builds", {"data": [{"type": "builds", "id": bid}]})
+# Apple sometimes answers 404 "no resource of type 'builds'" for a build it has just reported VALID;
+# it clears up after a few minutes, so retry before giving up.
+for attempt in range(8):
+    try:
+        call("POST", f"/betaGroups/{g['id']}/relationships/builds", {"data": [{"type": "builds", "id": bid}]})
+        break
+    except RuntimeError as e:
+        if "404" not in str(e) or attempt == 7:
+            raise
+        print("group: build not linkable yet, retrying in 60 s")
+        time.sleep(60)
 print("added to group", GROUP)
 
 # beta app review (needed before external testers see it; quick for later builds of an approved version)
