@@ -722,9 +722,28 @@ private struct LensRow: View {
                         }
                         .foregroundStyle(selected ? Theme.text : Theme.secondary)
                         .frame(minWidth: 46, minHeight: 36)
+                        .overlay(alignment: .top) {
+                            // A slot with two lenses (48 / 35): one dot each, in focal order (35 left),
+                            // the filled one is the lens this button shoots with now. (Shai, 2026-12-14)
+                            let pair = camera.lenses.filter { $0.slot == slot }.sorted { $0.focal < $1.focal }
+                            if pair.count > 1 {
+                                HStack(spacing: 3) {
+                                    ForEach(pair, id: \.id) { l in
+                                        let tint = selected ? Theme.text : Theme.secondary
+                                        Circle()
+                                            .strokeBorder(tint, lineWidth: 1)
+                                            .background(Circle().fill(l.id == lens.id ? tint : .clear))
+                                            .frame(width: 5, height: 5)
+                                    }
+                                }
+                                .padding(.top, 3)
+                                .accessibilityHidden(true)
+                            }
+                        }
                     }
                     .buttonStyle(BareButtonStyle())
                     .accessibilityLabel("\(lens.focal) millimetre")
+                    .accessibilityHint(camera.lenses.filter { $0.slot == slot }.count > 1 ? "Tap again to switch" : "")
                 }
             }
         }
