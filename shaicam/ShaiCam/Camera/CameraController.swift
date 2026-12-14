@@ -526,12 +526,14 @@ final class CameraController: NSObject, ObservableObject {
         let hasBayer = photoOutput.availableRawPhotoPixelFormatTypes.contains(where: {
             AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
         }) || (hasPro && photoOutput.isAppleProRAWEnabled)
-        // Up front: ProRAW is taken at the largest size, sensor RAW at the camera's default (smallest),
-        // Apple's photo at the largest. A real shot replaces each guess with the size it came out at.
+        // From the hardware only: ProRAW is always taken at the largest size, sensor RAW at the camera's
+        // default (smallest), Apple's photo at the largest. No remembered shot sizes: a 12 MP HEIC-only shot
+        // once made a 48 MP camera look like a 12 MP one (and then capped its HEIC sizes at 12).
+        _ = id
         let res = CaptureResolution(
-            proRAW: hasPro ? (measuredMP["\(id)|\(RawMode.proRAW.rawValue)"] ?? largest) : nil,
-            sensorRAW: hasBayer ? (measuredMP["\(id)|\(RawMode.bayer.rawValue)"] ?? smallest) : nil,
-            processed: measuredMP["\(id)|processed"] ?? largest,
+            proRAW: hasPro ? largest : nil,
+            sensorRAW: hasBayer ? smallest : nil,
+            processed: largest,
             zoom: Double(currentZoom),
             sourceProRAW: Self.mainCameraMP.pro,
             sourceSensorRAW: Self.mainCameraMP.sensor)
@@ -1096,7 +1098,9 @@ final class CameraController: NSObject, ObservableObject {
             }
             // 12 MP HEIC-only doesn't need the 48 MP readout: much faster.
             let needBig = save != .gradedOnly || heic != .mp12 || currentZoom > 1
-            if needBig && (!wantRaw || mode == .proRAW) {
+            // ProRAW is always the whole sensor (Shai, 2026-12-14: ProRAW and sensor RAW are two cameras,
+            // chosen on purpose; the HEIC size only sets what comes out). Apple's photo: full when needed.
+            if (wantRaw && mode == .proRAW) || (needBig && !wantRaw) {
                 settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
             }
             // Sensor RAW is one frame anyway. A fallback with the RAW match is taken like the calibration
@@ -1163,7 +1167,7 @@ final class CameraController: NSObject, ObservableObject {
                 completion: { [weak self] result in self?.captureFinished(id: id, result: result) })
             if let shotDevice = device?.uniqueID {
                 let rawUsed: RawMode? = wantRaw ? mode : nil
-                let fullProcessed = needBig && (!wantRaw || mode == .proRAW)   // same rule as maxPhotoDimensions above
+                let fullProcessed = (wantRaw && mode == .proRAW) || (needBig && !wantRaw)   // same rule as maxPhotoDimensions above
                 processor.measured = { [weak self] raw, processed in
                     self?.sessionQueue.async {
                         self?.recordMeasured(deviceID: shotDevice, rawMode: rawUsed, raw: raw,
@@ -1233,7 +1237,7 @@ final class CameraController: NSObject, ObservableObject {
             for i in 0..<count {
                 sessionQueue.asyncAfter(deadline: start + interval * Double(i)) { [self] in
                     let s = AVCapturePhotoSettings(rawPixelFormatType: format)
-                    if needBig && mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
+                    if mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }   // always the whole sensor
                     s.photoQualityPrioritization = .speed
                     if flashUsable { _ = applyFlash(s, wanted: true, what: "multi \(i + 1)/\(count)") }
                     collector.expect(s.uniqueID, index: i)
@@ -1277,7 +1281,7 @@ final class CameraController: NSObject, ObservableObject {
                 freeRun = run
             }
             let s = AVCapturePhotoSettings(rawPixelFormatType: format)
-            if (heic != .mp12 || zoom > 1) && mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }
+            if mode == .proRAW { s.maxPhotoDimensions = photoOutput.maxPhotoDimensions }   // always the whole sensor
             s.photoQualityPrioritization = .speed
             // FREE: flash per shot, as set at this press.
             let flashed = applyFlash(s, wanted: flashWanted, what: "free \(run.requested + 1)/\(run.count)")

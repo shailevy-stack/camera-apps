@@ -367,26 +367,14 @@ private struct TopBar: View {
     private var heicSourceMP: Double {
         res.heicSource(for: camera.rawMode, appleLook: camera.baseLook == .apple)
     }
-    /// Sizes smaller than or equal to what this camera gives.
-    private var heicChoices: [HeicSize] {
-        HeicSize.allCases.filter { $0.megapixels <= heicSourceMP * 1.05 }
+    /// The HEIC size is the preferred maximum (Shai, 2026-12-14): always choosable, remembered, and given
+    /// whenever the source (lens, crop, RAW format) allows; otherwise the largest size it really gives —
+    /// never upscaled. nil = smaller than every fixed size: the frame's own size.
+    private var effectiveHeic: HeicSize? {
+        if camera.heicSize.megapixels <= heicSourceMP * 1.05 { return camera.heicSize }
+        return HeicSize.allCases.last { $0.megapixels <= heicSourceMP * 1.05 }
     }
-    /// A "full" row when the camera's own size is clearly bigger than the largest fixed size it can give.
-    private var fullShown: Bool {
-        heicChoices.last.map { $0.megapixels < heicSourceMP * 0.95 } ?? true
-    }
-    /// nil = "full" (the chosen size is bigger than this camera gives).
-    private var heicBinding: Binding<HeicSize?> {
-        Binding(
-            get: {
-                if heicChoices.contains(camera.heicSize) { return camera.heicSize }
-                return fullShown ? nil : heicChoices.last
-            },
-            set: { new in
-                if let new { camera.heicSize = new }
-                else if let biggest = HeicSize.allCases.last { camera.heicSize = biggest }
-            })
-    }
+    private func fits(_ s: HeicSize) -> Bool { s.megapixels <= heicSourceMP * 1.05 }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -414,12 +402,25 @@ private struct TopBar: View {
                 Picker("Save", selection: $camera.saveMode) {
                     ForEach(SaveMode.allCases) { Text(saveLabel($0)).tag($0) }
                 }
-                // Only the sizes this camera can really give (ShaiCam never upscales); a bigger choice
-                // stays remembered for lenses that can.
-                Picker("HEIC size", selection: heicBinding) {
-                    ForEach(heicChoices) { Text("HEIC \($0.rawValue)").tag(Optional($0)) }
-                    if fullShown {
-                        Text("HEIC \(CaptureResolution.text(heicSourceMP)) · full").tag(HeicSize?.none)
+                // Every size stays choosable as the preferred maximum. ✓ = your choice; ● = what this lens
+                // really gives when that's less (iOS menus can't grey out a row that must stay tappable).
+                Section("HEIC size") {
+                    ForEach(HeicSize.allCases) { s in
+                        Button { camera.heicSize = s } label: {
+                            let here = CaptureResolution.text(min(heicSourceMP, s.megapixels))
+                            let text = fits(s) ? "HEIC \(s.rawValue)" : "HEIC \(s.rawValue) · \(here) on this lens"
+                            if s == camera.heicSize {
+                                Label(text, systemImage: "checkmark")
+                            } else if s == effectiveHeic {
+                                Label(text, systemImage: "smallcircle.filled.circle")
+                            } else {
+                                Text(text)
+                            }
+                        }
+                    }
+                    if effectiveHeic == nil {
+                        // Smaller than every fixed size (e.g. a crop of a 12 MP sensor): the frame's own size.
+                        Label("HEIC \(CaptureResolution.text(heicSourceMP)) · full frame", systemImage: "smallcircle.filled.circle")
                     }
                 }
             } label: {
