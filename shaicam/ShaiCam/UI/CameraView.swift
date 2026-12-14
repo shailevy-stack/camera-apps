@@ -569,9 +569,10 @@ private struct ViewfinderOverlay: View {
                                 }
                             }
                             .shadow(color: .black.opacity(0.4), radius: 2)
-                            if !(camera.isoAuto && camera.shutterAuto) {
-                                ExposureMeter(offset: camera.meterOffset)
-                            }
+                            // Always on (Shai, 2026-12-14). Manual: how far the set exposure is from the meter.
+                            // Auto: the camera follows its meter, so the needle shows the EV you dialled in.
+                            ExposureMeter(offset: camera.isoAuto && camera.shutterAuto
+                                          ? camera.evBias + camera.meterOffset : camera.meterOffset)
                         }
                         Spacer()
                         Histogram(bins: camera.histogram)
