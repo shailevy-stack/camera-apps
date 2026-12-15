@@ -210,9 +210,12 @@ struct ProcessView: View {
             header
             imageArea
             tabs
-            ScrollView { panel.padding(.horizontal, 16).padding(.vertical, 12) }
+            // Sliders clear of the iOS home bar (Shai, 2026-12-15): tighter rows, room below the last one,
+            // and a swipe up from the bottom edge needs a second swipe while PROCESS is open.
+            ScrollView { panel.padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 30) }
                 .frame(height: 250)
         }
+        .defersSystemGestures(on: .bottom)
         .background(Theme.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear { model.load() }
@@ -466,7 +469,7 @@ struct ProcessView: View {
     @ViewBuilder private var panel: some View {
         switch tab {
         case .light:
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 SliderRow(title: "EXPOSURE", value: $model.recipe.exposure, range: -4...4, format: "%+.2f")
                 SliderRow(title: "CONTRAST", value: $model.recipe.contrast)
                 SliderRow(title: "HIGHLIGHTS", value: $model.recipe.highlights)
@@ -475,7 +478,7 @@ struct ProcessView: View {
                 SliderRow(title: "BLACKS", value: $model.recipe.blacks)
             }
         case .color:
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 SliderRow(title: "TEMP", value: $model.recipe.temperature)
                 SliderRow(title: "TINT", value: $model.recipe.tint)
                 SliderRow(title: "VIBRANCE", value: $model.recipe.vibrance)
@@ -507,7 +510,7 @@ struct ProcessView: View {
                 CapsLabel(text: "TAP TO ADD · DRAG · DOUBLE-TAP A POINT TO REMOVE", size: 8)
             }
         case .texture:
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 SliderRow(title: "HALATION", value: $model.recipe.halation, range: 0...1)
                 SliderRow(title: "HALATION SIZE", value: $model.recipe.halationSize, range: 0...1, neutral: 0.5)
                 SliderRow(title: "GRAIN MELT", value: $model.recipe.melt, range: 0...1)
