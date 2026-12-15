@@ -27,14 +27,16 @@ struct CameraView: View {
     @State private var wbDragStart: Float?
     @State private var dragDecided = false
     @State private var markTick = 0
-    @AppStorage("showGrid") private var showGrid = true
+    /// DISPLAY button (Shai, 2026-12-15): what the viewfinder shows; replaces the old Grid switch.
+    @AppStorage("displayMode") private var displayRaw = DisplayMode.grid.rawValue
+    private var display: DisplayMode { DisplayMode(rawValue: displayRaw) ?? .grid }
 
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                TopBar(showGrid: $showGrid, showLUTManager: $showLUTs)
+                TopBar(displayRaw: $displayRaw, showLUTManager: $showLUTs)
                     .overlay { if showMulti { closeCatcher } }
 
                 ZStack {
@@ -67,9 +69,13 @@ struct CameraView: View {
                         }
                         if ended { evDragStart = nil; wbDragStart = nil; dragDecided = false }
                     }, blockedBottom: activeParam != nil ? 88 : (camera.isFront ? 0 : 64))
-                    ViewfinderOverlay(showGrid: showGrid,
+                    ViewfinderOverlay(showGrid: display.showsGrid, showText: display.showsText,
                                       lutName: lookName)
                         .allowsHitTesting(false)
+                    if display.showsLevel {
+                        LevelOverlay()
+                            .allowsHitTesting(false)
+                    }
                     if wbDragStart != nil {
                         Text("\(Int((camera.temperature / 50).rounded()) * 50)K")
                             .font(.system(size: 15, weight: .medium).monospacedDigit())
@@ -109,7 +115,7 @@ struct CameraView: View {
                             .frame(height: 88)
                             .background(Color.black.opacity(0.62))
                             .transition(.opacity)
-                    } else if !camera.isFront {
+                    } else if !camera.isFront && display.showsLenses {
                         LensRow()
                             .padding(.bottom, 14)
                             .transition(.opacity)
@@ -369,7 +375,7 @@ extension CameraView {
 
 private struct TopBar: View {
     @EnvironmentObject private var camera: CameraController
-    @Binding var showGrid: Bool
+    @Binding var displayRaw: Int
     @AppStorage(BatchEdits.pictureFormatKey) private var shareFormat = EditPipeline.Format.jpeg.rawValue
     @Binding var showLUTManager: Bool
     @State private var exportItems: ShareItems?
@@ -470,6 +476,16 @@ private struct TopBar: View {
 
             Spacer(minLength: 4)
 
+            // DISPLAY (Shai, 2026-12-15): steps through grid · level · clear · info only.
+            let display = DisplayMode(rawValue: displayRaw) ?? .grid
+            Button { displayRaw = display.next.rawValue } label: {
+                Image(systemName: display.icon)
+                    .font(.system(size: 16, weight: .light))
+                    .foregroundStyle(Color(hex: 0xBDBDBD))
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(display.label)
+
             Button { camera.toggleFront() } label: {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 16, weight: .light))
@@ -482,7 +498,6 @@ private struct TopBar: View {
                 Button { showLUTManager = true } label: {
                     Label("Look Manager…", systemImage: "square.stack.3d.up")
                 }
-                Toggle("Grid", isOn: $showGrid)
                 // A face anywhere in the frame drives focus and exposure; a tap still sets the spot.
                 Toggle("Face detection", isOn: $camera.faceDetection)
                 // Every Share (library, photo, PROCESS) sends pictures in this format.
@@ -523,6 +538,7 @@ private struct TopBar: View {
 private struct ViewfinderOverlay: View {
     @EnvironmentObject private var camera: CameraController
     let showGrid: Bool
+    var showText = true
     let lutName: String?
 
     /// "RAW + HEIC · 24 MM · 48 MP": what gets saved, the lens, and the HEIC's real size (the RAW's when
@@ -562,6 +578,7 @@ private struct ViewfinderOverlay: View {
                     .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
                 }
 
+                if showText {
                 VStack {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -587,6 +604,7 @@ private struct ViewfinderOverlay: View {
                     Spacer()
                 }
                 .padding(14)
+                }
             }
         }
     }
