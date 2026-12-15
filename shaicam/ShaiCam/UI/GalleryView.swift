@@ -474,11 +474,19 @@ struct AssetPager: View {
             .padding(.horizontal, 18)
             .padding(.top, 18)
 
-            // The look it was shot with (Shai, 2026-12-15).
-            HStack {
-                infoCell("LOOK", current.flatMap { edits.recipe(for: $0.localIdentifier)?.lookName }?.uppercased() ?? "")
+            // Source and look (Shai, 2026-12-15): "PRORAW · CLASSIC NEG". A RAW photo shows the look it has
+            // now (PROCESS can change it); a HEIC-only one keeps the look it was shot with (baked in; an edit
+            // is only a filter on top).
+            HStack(spacing: 5) {
+                let line = shotLine
+                CapsLabel(text: line.source)
+                if !line.look.isEmpty {
+                    CapsLabel(text: "·")
+                    CapsLabel(text: line.look, color: Theme.text)
+                }
                 Spacer()
             }
+            .lineLimit(1)
             .padding(.horizontal, 18)
             .padding(.top, 10)
 
@@ -571,6 +579,17 @@ struct AssetPager: View {
             sharing = false
             if !urls.isEmpty { share = ShareItems(urls: urls) }
         }
+    }
+
+    private var shotLine: (source: String, look: String) {
+        guard let a = current else { return ("", "") }
+        let id = a.localIdentifier
+        _ = edits.revision
+        let shot = edits.shotInfo(for: id)
+        let source = (shot?.source ?? (hasRaw ? "RAW" : "HEIC")).uppercased()
+        let recipe = edits.recipe(for: id)
+        let look = hasRaw ? (recipe.map { $0.lookName } ?? shot?.look) : (shot?.look ?? recipe?.lookName)
+        return (source, (look ?? "").uppercased())
     }
 
     private func infoCell(_ label: String, _ value: String) -> some View {

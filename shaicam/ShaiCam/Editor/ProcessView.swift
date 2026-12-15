@@ -103,6 +103,7 @@ struct ProcessView: View {
             TextField("Name", text: $presetName)
             Button("Save") {
                 basedOn = edits.addPreset(name: presetName, from: recipe, asShotTemp: shotTemp, asShotTint: shotTint)
+                if let p = basedOnPreset { recipe.lookName = p.name }   // the photo view shows it (Shai, 2026-12-15)
                 presetName = ""
                 toast = "Preset saved"
             }
@@ -371,7 +372,11 @@ struct ProcessView: View {
                          items: [StripItem(id: LUTStripModel.noneID, title: "NONE")]
                             + luts.entries.map { StripItem(id: $0.id, title: $0.title.uppercased()) },
                          selectedID: recipe.profileID ?? LUTStripModel.noneID,
-                         onSelect: { id in recipe.profileID = id == LUTStripModel.noneID ? nil : id },
+                         onSelect: { id in
+                             recipe.profileID = id == LUTStripModel.noneID ? nil : id
+                             // A LUT picked on its own (no preset) is the photo's look now.
+                             if basedOn == nil { recipe.lookName = recipe.profileID.flatMap { pid in luts.entries.first { $0.id == pid }?.title } }
+                         },
                          height: 100)
                 .padding(.top, 12)
                 SliderRow(title: "STRENGTH", value: $recipe.profileStrength, range: 0...1, neutral: 1,
@@ -692,6 +697,7 @@ struct ProcessView: View {
                               subtitle: profileTitle(p.recipe.profileID)
                                 + " · " + p.groups.filter { $0 != .profile }.map(\.label).joined(separator: ", ")) {
                         recipe = recipe.applying(p)
+                        recipe.lookName = p.name      // the photo view shows the look now on it (Shai, 2026-12-15)
                         basedOn = p.id
                     }
                     .contextMenu {

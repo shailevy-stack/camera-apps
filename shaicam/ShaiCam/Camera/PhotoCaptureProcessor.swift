@@ -13,6 +13,8 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     private let calibrate: ((CIImage) -> Void)?
     /// Called with the new photo's identifier when a RAW was saved (to attach the look to it).
     private let rawSaved: ((String, RawDeveloper.Output?) -> Void)?
+    /// Any save, RAW or not: the new photo's id.
+    private let shotSaved: ((String) -> Void)?
     /// Calibration shots: Apple's processed photo of the same frame, and the RAW develop (before the
     /// look), for the RAW match of cameras without RAW (InputProfile).
     private let learnBridge: ((Data, CIImage) -> Void)?
@@ -33,9 +35,11 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
          calibrate: ((CIImage) -> Void)? = nil,
          rawSaved: ((String, RawDeveloper.Output?) -> Void)? = nil,
          learnBridge: ((Data, CIImage) -> Void)? = nil,
+         shotSaved: ((String) -> Void)? = nil,
          completion: @escaping (Result<UIImage?, Error>) -> Void) {
         self.calibrate = calibrate
         self.rawSaved = rawSaved
+        self.shotSaved = shotSaved
         self.learnBridge = learnBridge
         self.saveMode = saveMode
         self.options = options
@@ -72,6 +76,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         let saveMode = saveMode, options = options
         let dng = dng, rawMetadata = rawMetadata, processed = processed, processedMetadata = processedMetadata
         let developed = developed, completion = completion, calibrate = calibrate, rawSaved = rawSaved
+        let shotSaved = shotSaved
         let learnBridge = learnBridge
         // Serial queue: one develop at a time keeps memory in check.
         developQueue.async {
@@ -98,6 +103,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
                 do {
                     let id = try await PhotoSaver.save(dng: dng, graded: result?.heic, mode: saveMode)
                     if saveMode != .gradedOnly, let id { rawSaved?(id, result) }
+                    if let id { shotSaved?(id) }
                     completion(.success(nil))
                 } catch {
                     completion(.failure(error))

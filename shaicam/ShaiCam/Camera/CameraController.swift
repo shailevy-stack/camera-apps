@@ -221,6 +221,8 @@ final class CameraController: NSObject, ObservableObject {
     private var look = EditRecipe()
     /// Called (main thread) with a new photo's identifier and the look it was shot with, when a RAW was saved.
     var onRawSaved: ((String, EditRecipe, Data?) -> Void)?
+    /// Every saved shot: its id and how it was shot (source, look).
+    var onShotSaved: ((String, ShotInfo) -> Void)?
     private var captureAngle: CGFloat = 90
     private var pollTimer: Timer?
 
@@ -1406,6 +1408,11 @@ final class CameraController: NSObject, ObservableObject {
                     DispatchQueue.main.async { self?.onRawSaved?(assetID, saved, preview) }
                 },
                 learnBridge: bridgeHook,
+                shotSaved: { [weak self] assetID in
+                    let info = ShotInfo(source: wantRaw ? (mode == .proRAW ? "ProRAW" : "Sensor RAW") : nil,
+                                        look: recipe.lookName)
+                    DispatchQueue.main.async { self?.onShotSaved?(assetID, info) }
+                },
                 completion: { [weak self] result in self?.captureFinished(id: id, result: result) })
             if let shotDevice = device?.uniqueID {
                 let rawUsed: RawMode? = wantRaw ? mode : nil

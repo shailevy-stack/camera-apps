@@ -340,6 +340,13 @@ enum PresetGroup: String, CaseIterable {
 
 /// Edits (per photo) and presets, kept inside the app. The originals in Photos are never changed.
 @MainActor
+/// How a photo was shot: the RAW it was developed from ("ProRAW", "Sensor RAW"; nil = Apple's photo,
+/// no RAW) and the look's name at the press.
+struct ShotInfo: Codable, Equatable {
+    var source: String?
+    var look: String?
+}
+
 final class EditStore: ObservableObject {
     @Published private(set) var presets: [EditPreset] = []
     /// Bumps when any photo's edit is saved, so the gallery can refresh its badges.
@@ -397,6 +404,7 @@ final class EditStore: ObservableObject {
     private let editsDir: URL
     private let previewsDir: URL
     private let presetsURL: URL
+    private let shotsDir: URL
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -404,6 +412,8 @@ final class EditStore: ObservableObject {
         previewsDir = support.appendingPathComponent("EditPreviews", isDirectory: true)
         try? FileManager.default.createDirectory(at: previewsDir, withIntermediateDirectories: true)
         presetsURL = support.appendingPathComponent("Presets.json")
+        shotsDir = support.appendingPathComponent("Shots", isDirectory: true)
+        try? FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: editsDir, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: presetsURL),
            let list = try? JSONDecoder().decode([EditPreset].self, from: data) {
@@ -458,7 +468,25 @@ final class EditStore: ObservableObject {
     }
 
     /// A deleted photo's edit and gallery preview.
+    // MARK: How each photo was shot (Shai, 2026-12-15): its source and look, for the photo view. Kept apart
+    // from the edit, so a HEIC-only photo (look baked in) shows its look without PROCESS applying it again.
+
+    private func shotURL(for assetID: String) -> URL {
+        shotsDir.appendingPathComponent(assetID.replacingOccurrences(of: "/", with: "_")).appendingPathExtension("json")
+    }
+
+    func shotInfo(for assetID: String) -> ShotInfo? {
+        guard let data = try? Data(contentsOf: shotURL(for: assetID)) else { return nil }
+        return try? JSONDecoder().decode(ShotInfo.self, from: data)
+    }
+
+    func saveShotInfo(_ info: ShotInfo, for assetID: String) {
+        if let data = try? JSONEncoder().encode(info) { try? data.write(to: shotURL(for: assetID), options: .atomic) }
+        revision += 1
+    }
+
     func remove(_ assetID: String) {
+        try? FileManager.default.removeItem(at: shotURL(for: assetID))
         try? FileManager.default.removeItem(at: url(for: assetID))
         try? FileManager.default.removeItem(at: previewURL(for: assetID))
         revision += 1

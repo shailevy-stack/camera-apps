@@ -243,6 +243,9 @@ struct CameraView: View {
                     if let preview { edits.savePreview(preview, for: id) }
                 }
             }
+            camera.onShotSaved = { [edits] id, info in
+                MainActor.assumeIsolated { edits.saveShotInfo(info, for: id) }
+            }
         }
         .onChange(of: luts.selectedID) { _, id in      // picked in the LUT manager
             edits.selectedLook = id.map { "l:\($0)" } ?? "none"
