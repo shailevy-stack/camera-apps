@@ -196,6 +196,7 @@ struct ProcessView: View {
     /// Pinch-zoom of the photo (not while the crop frame is up: there a pinch sets the frame).
     @State private var zoom = ZoomPan()
     @State private var pinchStart: ZoomPan?
+    @State private var pinching = false
     @State private var panStart: CGSize?
     @State private var cropPinchStart: CropRect?
     @Environment(\.displayScale) private var displayScale
@@ -214,6 +215,8 @@ struct ProcessView: View {
             // and a swipe up from the bottom edge needs a second swipe while PROCESS is open.
             ScrollView { panel.padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 30) }
                 .frame(height: 250)
+            // Room between the controls and the home bar (Shai, 2026-12-15: true of all PROCESS controls).
+            Color.clear.frame(height: 18)
         }
         .defersSystemGestures(on: .bottom)
         .background(Theme.bg.ignoresSafeArea())
@@ -362,6 +365,7 @@ struct ProcessView: View {
             // (While framing, the crop frame takes the touches.)
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { g in
+                    if pinching { panStart = nil; return }   // two fingers: the pinch moves it
                     if zoom.isZoomed {
                         showOriginal = false
                         if panStart == nil { panStart = zoom.offset }
@@ -378,23 +382,23 @@ struct ProcessView: View {
                     panStart = nil
                 },
                      including: framing ? .subviews : .all)
-            // Two fingers: zoom the view (while framing: the frame zooms in on the photo instead).
-            .simultaneousGesture(MagnifyGesture()
-                .onChanged { v in
-                    showOriginal = false
-                    if framing {
-                        pinchFrame(v.magnification)
-                    } else {
-                        if pinchStart == nil { pinchStart = zoom }
-                        guard let start = pinchStart else { return }
-                        zoom = ZoomPan.zoomed(from: start, to: start.scale * v.magnification,
-                                              anchor: v.startLocation, fitted: fit, bounds: bounds)
-                    }
+            // Two fingers: zoom the view and move it with the fingers, like Photos (while framing: the
+            // frame zooms in on the photo instead).
+            .gesture(PinchPan(onChanged: { m, a, b in
+                pinching = true
+                showOriginal = false
+                if framing {
+                    pinchFrame(m)
+                } else {
+                    if pinchStart == nil { pinchStart = zoom }
+                    guard let start = pinchStart else { return }
+                    zoom = ZoomPan.pinched(from: start, by: m, from: a, to: b, fitted: fit, bounds: bounds)
                 }
-                .onEnded { _ in
-                    pinchStart = nil
-                    cropPinchStart = nil
-                })
+            }, onEnded: {
+                pinching = false
+                pinchStart = nil
+                cropPinchStart = nil
+            }))
             // Double-tap: in to 3× where tapped, or back to the whole photo.
             .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { t in
                 guard !framing else { return }

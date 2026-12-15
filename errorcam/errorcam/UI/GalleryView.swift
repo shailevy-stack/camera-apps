@@ -389,6 +389,7 @@ struct AssetPager: View {
     var onShowAll: (() -> Void)? = nil
     @State private var hasRaw = false
     @State private var exif = PhotoInfo()
+    @State private var photoZoomed = false
     /// What's kept for the editor: "dng", "stack", "video", or nil.
     @State private var masterKind: String?
     private var hasMaster: Bool { masterKind != nil }
@@ -435,10 +436,12 @@ struct AssetPager: View {
 
             TabView(selection: $index) {
                 ForEach(Array(gallery.assets.enumerated()), id: \.element.localIdentifier) { i, asset in
-                    ZoomableAssetView(asset: asset).tag(i)
+                    ZoomableAssetView(asset: asset, zoomedIn: $photoZoomed).tag(i)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
+            // Zoomed in, a drag moves the photo instead of swiping to the next one.
+            .scrollDisabled(photoZoomed)
 
             HStack {
                 infoCell("ISO", exif.iso)
@@ -578,51 +581,67 @@ struct PhotoInfo {
 
 private struct ZoomableAssetView: View {
     let asset: PHAsset
+    /// True while this photo is zoomed in: the pager's swipe is off then, so a drag moves the photo.
+    @Binding var zoomedIn: Bool
     @EnvironmentObject private var gallery: GalleryModel
     @State private var image: UIImage?
-    @State private var scale: CGFloat = 1
-    @State private var lastScale: CGFloat = 1
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
+    @State private var zoom = ZoomPan()
+    @State private var pinchStart: ZoomPan?
+    @State private var panStart: CGSize?
+    @State private var pinching = false
 
     var body: some View {
         GeometryReader { geo in
+            let bounds = geo.size
+            let aspect = image.map { $0.size.width / max($0.size.height, 1) } ?? 1
+            let fit = ZoomPan.fitted(aspect, in: bounds)
             ZStack {
                 if let image {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
-                        .scaleEffect(scale)
-                        .offset(offset)
+                        .scaleEffect(zoom.scale)
+                        .offset(zoom.offset)
                 } else {
                     ProgressView().tint(Theme.text)
                 }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width: bounds.width, height: bounds.height)
+            .clipped()
             .contentShape(Rectangle())
-            .gesture(
-                MagnifyGesture()
-                    .onChanged { value in scale = max(1, lastScale * value.magnification) }
-                    .onEnded { _ in
-                        lastScale = scale
-                        if scale <= 1.01 { reset() }
-                    }
-            )
-            .gesture(
-                DragGesture()
-                    .onChanged { value in
-                        offset = CGSize(width: lastOffset.width + value.translation.width,
-                                        height: lastOffset.height + value.translation.height)
-                    }
-                    .onEnded { _ in lastOffset = offset },
-                including: scale > 1 ? .all : .none
-            )
-            .onTapGesture(count: 2) {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    if scale > 1 { reset() } else { scale = 2.5; lastScale = 2.5 }
+            // Two fingers: zoom and move with the fingers (Shai, 2026-12-15), like PROCESS.
+            .gesture(PinchPan(onChanged: { m, a, b in
+                pinching = true
+                if pinchStart == nil { pinchStart = zoom }
+                guard let start = pinchStart else { return }
+                zoom = ZoomPan.pinched(from: start, by: m, from: a, to: b, fitted: fit, bounds: bounds)
+            }, onEnded: {
+                pinching = false
+                pinchStart = nil
+                zoomedIn = zoom.isZoomed
+            }))
+            // Zoomed in: one finger drags to look around, edges stay on screen.
+            .simultaneousGesture(DragGesture(minimumDistance: 4)
+                .onChanged { g in
+                    guard !pinching else { panStart = nil; return }
+                    if panStart == nil { panStart = zoom.offset }
+                    guard let start = panStart else { return }
+                    zoom.offset = CGSize(width: start.width + g.translation.width,
+                                         height: start.height + g.translation.height)
+                    zoom.clamp(fitted: fit, bounds: bounds)
                 }
-            }
+                .onEnded { _ in panStart = nil },
+                including: zoom.isZoomed ? .all : .none)
+            // Double-tap: in to 2.5× where tapped, or back to the whole photo.
+            .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { t in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    zoom = zoom.isZoomed ? ZoomPan()
+                        : ZoomPan.zoomed(from: ZoomPan(), to: 2.5, anchor: t.location, fitted: fit, bounds: bounds)
+                }
+                zoomedIn = zoom.isZoomed
+            })
             .onAppear { load(geo.size) }
+            .onDisappear { zoom = ZoomPan(); if zoomedIn { zoomedIn = false } }
             .onChange(of: gallery.revision) { load(geo.size) }
         }
     }
@@ -633,8 +652,4 @@ private struct ZoomableAssetView: View {
                              contentMode: .aspectFit) { image = $0 }
     }
 
-    private func reset() {
-        scale = 1; lastScale = 1
-        offset = .zero; lastOffset = .zero
-    }
 }
