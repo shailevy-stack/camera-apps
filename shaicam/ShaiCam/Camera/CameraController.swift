@@ -29,6 +29,9 @@ final class CameraController: NSObject, ObservableObject {
             sessionQueue.async { self.applyFaceDetection(on) }
         }
     }
+    /// Where the face that focus follows sits, in portrait image coords (0...1, top-left); nil = no face
+    /// in charge (none found, a tap chose the spot, or Face detection off). The focus square follows it.
+    @Published private(set) var facePoint: CGPoint?
     @Published private(set) var iso: Float = 100
     @Published private(set) var shutter: Double = 1.0 / 125
     @Published private(set) var temperature: Float = 5500
@@ -151,6 +154,18 @@ final class CameraController: NSObject, ObservableObject {
     private let developQueue = DispatchQueue(label: "shaicam.develop", qos: .userInitiated)
     private let photoOutput = AVCapturePhotoOutput()
     private let videoOutput = AVCaptureVideoDataOutput()
+    private let metadataOutput = AVCaptureMetadataOutput()
+
+    // sessionQueue: focus spot state (Shai, 2026-12-15)
+    /// Face detection as the session sees it.
+    private var facesOn = true
+    /// A tap chose the spot: faces leave focus alone until the next lens switch.
+    private var tapChoseSpot = false
+    /// The spot focus and exposure are on now (sensor coords), nil = the centre.
+    private var focusSpot: CGPoint?
+    /// The face focus is following (sensor coords) and when a face was last seen.
+    private var followedFace: CGPoint?
+    private var lastFaceSeen = Date.distantPast
 
     private var configured = false
     private var devices: [String: AVCaptureDevice] = [:]
@@ -277,6 +292,11 @@ final class CameraController: NSObject, ObservableObject {
             videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
             session.addOutput(videoOutput)
         }
+        if session.canAddOutput(metadataOutput) {
+            session.addOutput(metadataOutput)
+            metadataOutput.setMetadataObjectsDelegate(self, queue: sessionQueue)
+        }
+        configureMetadata()
         configurePhotoOutput()
         configureVideoConnection()
         session.commitConfiguration()
@@ -513,6 +533,7 @@ final class CameraController: NSObject, ObservableObject {
             setupRotation(for: d)
             configurePhotoOutput()
             configureVideoConnection()
+            configureMetadata()
             session.commitConfiguration()
             publishDeviceRanges()
             applyManual(force: true)
@@ -736,7 +757,7 @@ final class CameraController: NSObject, ObservableObject {
 
         if focusChanged {
             if m.focusAuto {
-                if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+                if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = focusSpot ?? CGPoint(x: 0.5, y: 0.5) }
                 if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
             } else if d.isLockingFocusWithCustomLensPositionSupported {
                 d.setFocusModeLocked(lensPosition: m.lensPosition, completionHandler: nil)
@@ -767,16 +788,78 @@ final class CameraController: NSObject, ObservableObject {
 
     /// sessionQueue: face-driven focus and exposure on or off, decided by the app, not by iOS.
     private func applyFaceDetection(_ on: Bool) {
+        let wasOn = facesOn
+        facesOn = on
+        if let d = device, (try? d.lockForConfiguration()) != nil {
+            d.automaticallyAdjustsFaceDrivenAutoFocusEnabled = false
+            d.isFaceDrivenAutoFocusEnabled = on
+            d.automaticallyAdjustsFaceDrivenAutoExposureEnabled = false
+            d.isFaceDrivenAutoExposureEnabled = on
+            d.unlockForConfiguration()
+        }
+        guard on != wasOn, configured else { return }
+        configureMetadata()
+        // Switched off while a face had focus: back to the centre (a tapped spot stays).
+        if !on, followedFace != nil { dropFace() }
+    }
+
+    /// sessionQueue: ask for faces only while Face detection is on. Coordinates stay the sensor's own
+    /// (no rotation, no mirroring), the same space as the focus point.
+    private func configureMetadata() {
+        guard session.outputs.contains(metadataOutput) else { return }
+        let faces = facesOn && metadataOutput.availableMetadataObjectTypes.contains(.face)
+        metadataOutput.metadataObjectTypes = faces ? [.face] : []
+        if let c = metadataOutput.connection(with: .metadata), c.isVideoMirroringSupported {
+            c.automaticallyAdjustsVideoMirroring = false
+            c.isVideoMirrored = false
+        }
+    }
+
+    /// sessionQueue: focus and exposure on a sensor point, continuous.
+    private func pointFocus(at poi: CGPoint) {
         guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
         defer { d.unlockForConfiguration() }
-        d.automaticallyAdjustsFaceDrivenAutoFocusEnabled = false
-        d.isFaceDrivenAutoFocusEnabled = on
-        d.automaticallyAdjustsFaceDrivenAutoExposureEnabled = false
-        d.isFaceDrivenAutoExposureEnabled = on
+        d.isSubjectAreaChangeMonitoringEnabled = false
+        if manual.focusAuto, d.isFocusPointOfInterestSupported, d.isFocusModeSupported(.continuousAutoFocus) {
+            d.focusPointOfInterest = poi
+            d.focusMode = .continuousAutoFocus
+        }
+        if manual.isoAuto && manual.shutterAuto, d.isExposurePointOfInterestSupported {
+            d.exposurePointOfInterest = poi
+            d.exposureMode = .continuousAutoExposure
+        }
+    }
+
+    /// sessionQueue: the face is gone (or face detection off): focus back on the centre.
+    private func dropFace() {
+        followedFace = nil
+        focusSpot = nil
+        pointFocus(at: CGPoint(x: 0.5, y: 0.5))
+        publishFace(nil)
+    }
+
+    /// sessionQueue: sensor point → portrait image point (the inverse of the tap mapping).
+    private func portraitPoint(fromSensor c: CGPoint) -> CGPoint {
+        let front = device?.position == .front
+        let q = front ? CGPoint(x: c.y, y: c.x) : CGPoint(x: 1 - c.y, y: c.x)
+        let z = front ? 1 : currentZoom
+        return CGPoint(x: 0.5 + (q.x - 0.5) * z, y: 0.5 + (q.y - 0.5) * z)
+    }
+
+    private func publishFace(_ sensor: CGPoint?) {
+        let p = sensor.map(portraitPoint(fromSensor:))
+        DispatchQueue.main.async {
+            if let p, let old = self.facePoint, hypot(p.x - old.x, p.y - old.y) < 0.008 { return }
+            self.facePoint = p
+        }
     }
 
     /// sessionQueue: focus and exposure back on the centre, continuous (lens switch, startup).
     private func focusOnCentre() {
+        tapChoseSpot = false
+        focusSpot = nil
+        followedFace = nil
+        publishFace(nil)
         guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
         defer { d.unlockForConfiguration() }
         d.isSubjectAreaChangeMonitoringEnabled = false
@@ -797,6 +880,11 @@ final class CameraController: NSObject, ObservableObject {
         let q = CGPoint(x: 0.5 + (p.x - 0.5) / z, y: 0.5 + (p.y - 0.5) / z)   // undo the 48 mm crop
         let poi = isFront ? CGPoint(x: q.y, y: q.x) : CGPoint(x: q.y, y: 1 - q.x)
         sessionQueue.async { [self] in
+            // A tap wins over faces until the next lens switch.
+            tapChoseSpot = true
+            focusSpot = poi
+            followedFace = nil
+            publishFace(nil)
             guard let d = device, (try? d.lockForConfiguration()) != nil else { return }
             defer { d.unlockForConfiguration() }
             if manual.focusAuto, d.isFocusPointOfInterestSupported, d.isFocusModeSupported(.continuousAutoFocus) {
@@ -1486,6 +1574,39 @@ final class CameraController: NSObject, ObservableObject {
             self.shutterBlink = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { self.shutterBlink = false }
         }
+    }
+}
+
+// MARK: - Faces (Shai, 2026-12-15)
+
+extension CameraController: AVCaptureMetadataOutputObjectsDelegate {
+    /// sessionQueue. With Face detection on and no tapped spot, focus and exposure follow the biggest face
+    /// in view, and the focus square with them. No face for a moment → back to the centre.
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject],
+                        from connection: AVCaptureConnection) {
+        guard facesOn, !tapChoseSpot else { return }
+        guard manual.focusAuto || (manual.isoAuto && manual.shutterAuto) else { return }
+        // Only faces inside the visible frame (48 mm and MACRO are crops of the sensor).
+        let half = 0.5 / max(currentZoom, 1)
+        let faces = objects.compactMap { $0 as? AVMetadataFaceObject }.filter {
+            abs($0.bounds.midX - 0.5) <= half && abs($0.bounds.midY - 0.5) <= half
+        }
+        guard let face = faces.max(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height })
+        else {
+            guard followedFace != nil else { return }
+            // Faces flicker out for a frame or two; wait before giving up on it.
+            sessionQueue.asyncAfter(deadline: .now() + 0.7) { [self] in
+                if followedFace != nil, !tapChoseSpot, Date().timeIntervalSince(lastFaceSeen) > 0.6 { dropFace() }
+            }
+            return
+        }
+        lastFaceSeen = Date()
+        let c = CGPoint(x: face.bounds.midX, y: face.bounds.midY)
+        if let f = followedFace, hypot(c.x - f.x, c.y - f.y) < 0.015 { return }   // small moves: leave it
+        followedFace = c
+        focusSpot = c
+        pointFocus(at: c)
+        publishFace(c)
     }
 }
 

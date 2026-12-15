@@ -28,6 +28,15 @@ final class PreviewRenderer: NSObject, MTKViewDelegate {
     /// Where the image sits inside the drawable (pixels, bottom-left origin).
     var imageRect: CGRect { lock.withLock { _imageRect } }
 
+    /// An image point (0...1, top-left) as a point in a view of `size` showing this drawable.
+    func viewPoint(forImage p: CGPoint, in size: CGSize) -> CGPoint? {
+        let (rect, t) = lock.withLock { (_imageRect, _targetSize) }
+        guard rect.width > 0, t.width > 0, t.height > 0 else { return nil }
+        let x = (rect.minX + p.x * rect.width) / t.width * size.width
+        let y = (t.height - rect.maxY + p.y * rect.height) / t.height * size.height
+        return CGPoint(x: x, y: y)
+    }
+
     func push(_ image: CIImage) {
         lock.withLock { latest = image; hasNewFrame = true }
     }

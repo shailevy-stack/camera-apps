@@ -78,13 +78,19 @@ struct CameraView: View {
                             .background(Color.black.opacity(0.55), in: Capsule())
                             .allowsHitTesting(false)
                     }
-                    // Always on (Shai, 2026-12-14): where focus really is — the centre until you tap,
-                    // then the tapped spot (continuous there) until the next tap or a lens switch.
+                    // Always on (Shai, 2026-12-14): where focus really is — the centre, or the face focus
+                    // follows (Face detection, 2026-12-15), until you tap; then the tapped spot (continuous
+                    // there) until the next tap or a lens switch.
                     GeometryReader { geo in
-                        let p = focusMark ?? CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                        let centre = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                        let face = focusMark == nil
+                            ? camera.facePoint.flatMap { camera.renderer.viewPoint(forImage: $0, in: geo.size) }
+                            : nil
+                        let p = focusMark ?? face ?? centre
                         FocusBracket(ev: camera.evBias, showEV: evDragStart != nil || camera.evBias != 0,
                                      focusing: camera.isFocusing)
                             .position(p)
+                            .animation(.easeOut(duration: 0.18), value: camera.facePoint)
                     }
                     .allowsHitTesting(false)
                     if camera.shutterBlink { Color.black }
