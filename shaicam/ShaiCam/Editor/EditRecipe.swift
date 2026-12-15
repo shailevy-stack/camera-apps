@@ -56,12 +56,12 @@ struct EditRecipe: Codable, Equatable {
     /// Straighten, after the quarter turns: degrees, positive = clockwise, −45…45. The picture is
     /// cropped in automatically to the largest rectangle of the same shape (no empty corners).
     var straighten: Double = 0
-    // Lens (Shai, 2026-12-15). The profile and distortion are per photo (each lens differs) and never part
-    // of a preset; vignette can travel in one.
-    /// RAW only: Apple's lens correction carried in the DNG. nil = Core Image's own default for the file.
-    var lensProfile: Bool? = nil
-    var vignette: Double = 0                   // -1...1: below 0 darkens the corners, above 0 lifts them
-    var distortion: Double = 0                 // -1...1: above 0 straightens barrel, below 0 pincushion
+    // Vignette (Shai, 2026-12-15): post-crop, always centred on the framed photo, an exposure change in stops
+    // with highlights protected (as Lightroom's post-crop vignette, Highlight Priority).
+    var vignette: Double = 0                   // strength, -1...1 = -2...+2 stops at the corners
+    var vignetteMidpoint: Double = 0.5         // 0...1: 0 reaches in to the centre, 1 only the corners
+    var vignetteRoundness: Double = 0          // -1...1: below 0 more rectangular, above 0 a circle
+    var vignetteFeather: Double = 0.5          // 0...1: hard edge ... soft fade
     /// The look (preset or LUT) a photo was shot with — for display only.
     var lookName: String? = nil
     // As shot — set by the camera at the shutter press, not by a slider: the exposure the develop was
@@ -144,8 +144,6 @@ struct EditRecipe: Codable, Equatable {
         r.rotation = 0
         r.mirrored = false
         r.straighten = 0
-        r.lensProfile = nil
-        r.distortion = 0
         r.baseExposure = 0
         r.baseHighlights = 0
         r.noiseReduction = nil
@@ -241,9 +239,10 @@ extension EditRecipe {
         cropAspect = (try? c.decodeIfPresent(String.self, forKey: .cropAspect)) ?? nil
         noiseReduction = (try? c.decodeIfPresent(Double.self, forKey: .noiseReduction)) ?? nil
         colorNoiseReduction = (try? c.decodeIfPresent(Double.self, forKey: .colorNoiseReduction)) ?? nil
-        lensProfile = (try? c.decodeIfPresent(Bool.self, forKey: .lensProfile)) ?? nil
         vignette = v(.vignette, d.vignette)
-        distortion = v(.distortion, d.distortion)
+        vignetteMidpoint = v(.vignetteMidpoint, d.vignetteMidpoint)
+        vignetteRoundness = v(.vignetteRoundness, d.vignetteRoundness)
+        vignetteFeather = v(.vignetteFeather, d.vignetteFeather)
     }
 }
 
@@ -329,7 +328,9 @@ enum PresetGroup: String, CaseIterable {
         case .mist: r.mistAmount = p.mistAmount; r.mistWhite = p.mistWhite; r.mistSize = p.mistSize
         case .sharpening: r.sharpness = p.sharpness; r.sharpRadius = p.sharpRadius
         case .smartHDR: r.smartHDR = p.smartHDR
-        case .vignette: r.vignette = p.vignette
+        case .vignette:
+            r.vignette = p.vignette; r.vignetteMidpoint = p.vignetteMidpoint
+            r.vignetteRoundness = p.vignetteRoundness; r.vignetteFeather = p.vignetteFeather
         }
     }
 

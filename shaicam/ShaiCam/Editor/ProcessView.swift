@@ -35,7 +35,7 @@ struct ProcessView: View {
 
     enum Panel: String, CaseIterable, Identifiable {
         case profile = "PROFILE", light = "LIGHT", color = "COLOR", curve = "CURVE", split = "SPLIT TONE",
-             effects = "MIST", texture = "TEXTURE", lens = "LENS", crop = "CROP", presets = "PRESETS"
+             effects = "MIST", texture = "TEXTURE", crop = "CROP", vignette = "VIGNETTE", presets = "PRESETS"
         var id: String { rawValue }
     }
 
@@ -477,29 +477,26 @@ struct ProcessView: View {
                 .padding(.vertical, 6)
                 Spacer(minLength: 0)
             }
-        case .lens:
+        case .crop:
+            cropPanel
+        case .vignette:
+            // Post-crop vignette (Shai, 2026-12-15): centred on the framed photo, after the crop.
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    // Apple's own correction from the DNG (RAW only), on or off.
-                    HStack {
-                        CapsLabel(text: "LENS PROFILE")
-                        Spacer()
-                        if engine.lensProfileSupported {
-                            BoxedSegments(options: [false, true], selection: lensProfile) { $0 ? "ON" : "OFF" }
-                        } else {
-                            CapsLabel(text: engine.isRaw ? "NOT IN FILE" : "RAW ONLY", color: Theme.secondary)
-                        }
+                    SliderRow(title: "STRENGTH", value: $recipe.vignette, range: -1...1, neutral: 0) {
+                        String(format: "%+.1f EV", $0 * 2)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 6)
-                    bipolar("VIGNETTE", $recipe.vignette)
-                    bipolar("DISTORTION", $recipe.distortion)
+                    SliderRow(title: "MIDPOINT", value: $recipe.vignetteMidpoint, range: 0...1, neutral: 0.5) {
+                        "\(Int(($0 * 100).rounded()))"
+                    }
+                    bipolar("ROUNDNESS", $recipe.vignetteRoundness)
+                    SliderRow(title: "FEATHER", value: $recipe.vignetteFeather, range: 0...1, neutral: 0.5) {
+                        "\(Int(($0 * 100).rounded()))"
+                    }
                 }
                 .padding(.vertical, 6)
                 Spacer(minLength: 0)
             }
-        case .crop:
-            cropPanel
         case .presets:
             presetsPanel
         }
@@ -653,12 +650,6 @@ struct ProcessView: View {
             }
             .padding(.horizontal, 18)
             .padding(.top, 12)
-    }
-
-    /// Lens profile: as the file has it until changed (stored only when it differs from that).
-    private var lensProfile: Binding<Bool> {
-        Binding(get: { recipe.lensProfile ?? engine.lensProfileDefault },
-                set: { recipe.lensProfile = $0 == engine.lensProfileDefault ? nil : $0 })
     }
 
     private func bipolar(_ title: String, _ value: Binding<Double>, height: CGFloat = 34) -> some View {

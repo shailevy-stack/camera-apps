@@ -195,49 +195,31 @@ enum EditPipeline {
     private static let detailAtZero: Float = 0.4
     private static let detailAtBottom: Float = 0.1
 
-    // MARK: Lens (Shai, 2026-12-15): vignette and distortion, on the whole frame before any crop or turn.
+    // MARK: Vignette (Shai, 2026-12-15): post-crop, centred on the framed photo.
 
-    private static let vignetteKernel = CIKernel(source: """
-        kernel vec4 shaiVignette(sampler s, vec2 c, float halfDiag, float stops) {
-            vec4 p = sample(s, samplerCoord(s));
-            float r = clamp(distance(destCoord(), c) / halfDiag, 0.0, 1.0);
-            return vec4(p.rgb * exp2(stops * pow(r, 2.2)), p.a);
+    private static let vignetteKernel = CIColorKernel(source: """
+        kernel vec4 shaiVignette(__sample p, vec2 c, vec2 hs, float stops, float mid, float rnd, float feather) {
+            vec2 e = (destCoord() - c) / hs;                          // oval following the frame
+            vec2 k = (destCoord() - c) / length(hs) * 1.41421356;     // circle, same reach at the corners
+            vec2 q = abs(mix(e, k, max(rnd, 0.0)));
+            float n = 2.0 + max(-rnd, 0.0) * 6.0;                     // below 0: towards a rectangle
+            float r = pow(pow(q.x, n) + pow(q.y, n), 1.0 / n);
+            float r0 = mix(0.15, 1.25, mid);
+            float t = smoothstep(r0, r0 + mix(0.05, 1.2, feather), r);
+            float L = max(max(p.r, p.g), p.b);
+            float protect = stops < 0.0 ? 1.0 - 0.6 * smoothstep(0.7, 1.4, L) : 1.0;
+            return vec4(p.rgb * exp2(stops * t * protect), p.a);
         }
         """)
 
-    private static let distortKernel = CIWarpKernel(source: """
-        kernel vec2 shaiDistort(vec2 c, float halfDiag, float k, float s) {
-            vec2 d = destCoord() - c;
-            float r = length(d) / halfDiag;
-            return c + d * (1.0 + k * r * r) * s;
-        }
-        """)
-
-    /// Vignette (±1.5 stops in the corners, linear light) and radial distortion. The warp only ever pulls
-    /// pixels in from closer to the centre, so the frame stays full: no empty corners, a slight crop.
-    static func lensCorrect(_ image: CIImage, _ r: EditRecipe) -> CIImage {
+    /// Exposure in stops towards the frame's edges (±2 at full strength), highlights kept bright.
+    static func vignetted(_ image: CIImage, _ r: EditRecipe) -> CIImage {
         let e = image.extent
-        guard e.width > 0, e.height > 0, !e.isInfinite else { return image }
-        let c = CIVector(x: e.midX, y: e.midY)
-        let halfDiag = hypot(e.width, e.height) / 2
-        var out = image
-        if abs(r.vignette) > 0.001, let k = vignetteKernel {
-            out = k.apply(extent: e, roiCallback: { _, rect in rect },
-                          arguments: [out, c, halfDiag, Float(r.vignette * 1.5)]) ?? out
-        }
-        if abs(r.distortion) > 0.001, let warp = distortKernel {
-            let k = -0.2 * r.distortion
-            let s = 1 / max(1, 1 + k)
-            let fmin = k < 0 ? 1 + k : s
-            let center = CGPoint(x: e.midX, y: e.midY)
-            out = warp.apply(extent: e, roiCallback: { _, rect in
-                // Sources lie between the rect and the rect pulled towards the centre by fmin.
-                let t = CGAffineTransform(translationX: center.x, y: center.y)
-                    .scaledBy(x: fmin, y: fmin).translatedBy(x: -center.x, y: -center.y)
-                return rect.union(rect.applying(t)).insetBy(dx: -2, dy: -2)
-            }, image: out.clampedToExtent(), arguments: [c, halfDiag, Float(k), Float(s)])?.cropped(to: e) ?? out
-        }
-        return out
+        guard abs(r.vignette) > 0.001, e.width > 0, e.height > 0, !e.isInfinite, let k = vignetteKernel else { return image }
+        return k.apply(extent: e, arguments: [image, CIVector(x: e.midX, y: e.midY),
+                                              CIVector(x: e.width / 2, y: e.height / 2),
+                                              Float(r.vignette * 2), Float(r.vignetteMidpoint),
+                                              Float(r.vignetteRoundness), Float(r.vignetteFeather)]) ?? image
     }
 
     static func setSourceDetail(_ raw: CIRAWFilter, _ r: EditRecipe) {
@@ -436,8 +418,8 @@ enum EditPipeline {
     /// Orientation, then the crop: how the photo is shown and exported.
     static func framed(_ input: CIImage, _ r: EditRecipe) -> CIImage {
         let img = oriented(input, r)
-        guard let c = cropRect(r.crop, in: img.extent) else { return img }
-        return img.cropped(to: c).transformed(by: CGAffineTransform(translationX: -c.minX, y: -c.minY))
+        guard let c = cropRect(r.crop, in: img.extent) else { return vignetted(img, r) }
+        return vignetted(img.cropped(to: c).transformed(by: CGAffineTransform(translationX: -c.minX, y: -c.minY)), r)
     }
 
     /// Curves and split toning.
@@ -754,10 +736,6 @@ final class EditSource {
     /// Processed photos: the decoded image (linear, upright), at preview size when asked.
     private let processed: CIImage?
     var isRaw: Bool { raw != nil }
-    /// Apple's lens correction in the DNG: whether the file carries one, and whether Core Image applies it
-    /// unless told otherwise.
-    let lensProfileSupported: Bool
-    let lensProfileDefault: Bool
 
     /// White point a processed photo is taken to be balanced to.
     static let processedWhite = EditPipeline.AsShot(temperature: 6500, tint: 0)
@@ -773,8 +751,7 @@ final class EditSource {
             guard let raw = CIRAWFilter(imageData: data, identifierHint: "com.adobe.raw-image") else { return nil }
             self.raw = raw
             self.processed = nil
-            self.lensProfileSupported = raw.isLensCorrectionSupported
-            self.lensProfileDefault = raw.isLensCorrectionEnabled
+
             self.asShot = EditPipeline.AsShot(temperature: raw.neutralTemperature, tint: raw.neutralTint)
             if let side = previewSide {
                 let native = raw.nativeSize
@@ -800,8 +777,7 @@ final class EditSource {
             }
             self.raw = nil
             self.processed = img
-            self.lensProfileSupported = false
-            self.lensProfileDefault = false
+
             self.asShot = Self.processedWhite
             self.noise = EditPipeline.NoiseContext(iso: iso, rawNR: false, preDenoised: true)
         }
@@ -820,13 +796,9 @@ final class EditSource {
             if raw.neutralTint != tint { raw.neutralTint = tint }
             EditPipeline.setSourceDetail(raw, r)
             EditPipeline.setSourceNoise(raw, r)
-            if lensProfileSupported {
-                let want = r.lensProfile ?? lensProfileDefault
-                if raw.isLensCorrectionEnabled != want { raw.isLensCorrectionEnabled = want }
-            }
-            return raw.outputImage.map { EditPipeline.lensCorrect($0, r) }
+            return raw.outputImage
         }
-        guard let img = processed.map({ EditPipeline.lensCorrect($0, r) }) else { return nil }
+        guard let img = processed else { return nil }
         guard r.hasWhiteBalance else { return img }
         // Same meaning as the RAW's white point: telling it the light was bluer makes the photo warmer.
         let wb = r.effectiveWB(asShotTemp: Double(asShot.temperature), asShotTint: Double(asShot.tint))
@@ -855,9 +827,6 @@ final class ProcessEngine: ObservableObject {
     @Published private(set) var isRaw = true
     /// The file carries Apple's Smart HDR local tone map (ProRAW).
     @Published private(set) var hasSmartHDR = false
-    /// The RAW carries Apple's lens correction, and whether it's on unless the edit says otherwise.
-    @Published private(set) var lensProfileSupported = false
-    @Published private(set) var lensProfileDefault = false
     /// What the edit is made from, for the header: PRORAW, RAW, HEIC or JPEG.
     @Published private(set) var sourceKind = ""
 
@@ -953,9 +922,7 @@ final class ProcessEngine: ObservableObject {
                 }
             }
             DispatchQueue.main.async { self.autoNoise = (noise.autoLuma, noise.autoColor) }
-            let lensOK = src.lensProfileSupported, lensOn = src.lensProfileDefault
-            let lensModel = ((src.props[kCGImagePropertyExifDictionary as String] as? [String: Any])?[kCGImagePropertyExifLensModel as String] as? String) ?? "?"
-            MatchDebug.log("lens profile: \(kind) \(lensModel) supported \(lensOK) on by default \(lensOn)")
+
             if let developed = src.developed(.neutral) {
                 let size = developed.extent.size
                 DispatchQueue.main.async { self.imageSize = size }
@@ -965,8 +932,6 @@ final class ProcessEngine: ObservableObject {
                 self.sourceData = data
                 self.isRaw = isRaw
                 self.hasSmartHDR = smartHDR
-                self.lensProfileSupported = lensOK
-                self.lensProfileDefault = lensOn
                 self.sourceKind = kind
                 self.asShot = src.asShot
                 self.ready = true
