@@ -407,7 +407,7 @@ final class FrameStack {
         props[kCGImagePropertyOrientation as String] = 1
         if var tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
-            tiff[kCGImagePropertyTIFFSoftware as String] = "errorcam \(Self.version)"
+            tiff[kCGImagePropertyTIFFSoftware as String] = "KORN \(Self.version)"
             tiff[kCGImagePropertyTIFFImageDescription as String] = note
             props[kCGImagePropertyTIFFDictionary as String] = tiff
         }
@@ -454,12 +454,12 @@ final class FrameStack {
 
     var note: String {
         if exposures > 1 {
-            return String(format: "errorcam multiple exposure %d/%d %@ each %@ %d frames span %.3fs push %.1f ev %+.1f gain %+.2f eff ISO %.0f look %@",
+            return String(format: "KORN multiple exposure %d/%d %@ each %@ %d frames span %.3fs push %.1f ev %+.1f gain %+.2f eff ISO %.0f look %@",
                           exposuresDone, exposures, blend.rawValue,
                           plan.video ? "live-nd" : (plan.frames > 1 ? "confetti" : "single"), plan.frames, plan.span,
                           depth, ev, plan.push, plan.effectiveISO, mode.stock)
         }
-        return String(format: "errorcam push %.1f ev %+.1f gain %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
+        return String(format: "KORN push %.1f ev %+.1f gain %+.2f eff ISO %.0f frames %d/%d span %.3fs %@ look %@",
                depth, ev, plan.push, plan.effectiveISO, added, plan.frames, plan.span,
                plan.video ? "live-nd" : (plan.frames > 1 ? "confetti" : "single"), mode.stock)
     }
@@ -579,7 +579,7 @@ final class FreeMultiStack {
     func finish() -> (result: FrameStack.Result, stack: FrameStack)? {
         guard let o = outer, let first else { return nil }
         let image = CIImage(cvPixelBuffer: o, options: [.colorSpace: ErrorDeveloper.linear])
-        var note = String(format: "errorcam multiple exposure FREE %d/%d %@ look %@", merged, count, blend.rawValue, first.mode.stock)
+        var note = String(format: "KORN multiple exposure FREE %d/%d %@ look %@", merged, count, blend.rawValue, first.mode.stock)
         if merged == 1 { note = first.note }                     // one exposure kept: a plain photo
         outer = nil
         spare = nil

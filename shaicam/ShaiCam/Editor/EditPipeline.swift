@@ -720,7 +720,7 @@ enum EditPipeline {
         props[kCGImagePropertyOrientation as String] = 1
         if var tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
-            tiff[kCGImagePropertyTIFFSoftware as String] = "ShaiCam"
+            tiff[kCGImagePropertyTIFFSoftware as String] = "Apparat"
             props[kCGImagePropertyTIFFDictionary as String] = tiff
         }
         props.removeValue(forKey: kCGImagePropertyDNGDictionary as String)

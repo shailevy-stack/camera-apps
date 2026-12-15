@@ -52,7 +52,7 @@ enum BatchEdits {
             let ext = picture == .heic ? "heic" : "jpg"
             for job in jobs {
                 autoreleasepool {
-                    let base = "ShaiCam_" + stamp.string(from: job.asset.creationDate ?? Date())
+                    let base = "Apparat_" + stamp.string(from: job.asset.creationDate ?? Date())
                     var name = base
                     var n = 2
                     while used.contains(name) { name = "\(base)_\(n)"; n += 1 }

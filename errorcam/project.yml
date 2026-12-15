@@ -29,7 +29,7 @@ targets:
     info:
       path: errorcam/Info.plist
       properties:
-        CFBundleDisplayName: errorcam
+        CFBundleDisplayName: KORN
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -37,6 +37,6 @@ targets:
         UIRequiresFullScreen: true
         UIStatusBarHidden: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSCameraUsageDescription: errorcam needs the camera to take photos.
-        NSPhotoLibraryUsageDescription: errorcam shows, favorites and saves your photos.
-        NSPhotoLibraryAddUsageDescription: errorcam saves its RAW frames and developed photos to Photos.
+        NSCameraUsageDescription: KORN needs the camera to take photos.
+        NSPhotoLibraryUsageDescription: KORN shows, favorites and saves your photos.
+        NSPhotoLibraryAddUsageDescription: KORN saves its RAW frames and developed photos to Photos.

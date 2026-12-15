@@ -140,7 +140,7 @@ struct GalleryView: View {
         } message: {
             Text(ShareText.rawNote(count: shareAsk.count, withRaw: shareAsk.filter { gallery.hasRaw($0) }.count))
         }
-        .confirmationDialog("Clear the RAW errorcam keeps for PROCESS?", isPresented: $confirmClear, titleVisibility: .visible) {
+        .confirmationDialog("Clear the RAW KORN keeps for PROCESS?", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("Clear \(keptText)", role: .destructive) { gallery.clearKept() }
         } message: {
             Text("Your photos and their edits stay in Photos. PROCESS will start again from the JPG, with fresh sliders.")

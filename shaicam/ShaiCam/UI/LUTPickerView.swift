@@ -62,7 +62,7 @@ struct LUTPickerView: View {
                 }
                 .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
 
-                Text("AirDrop .cube files to your phone, or add them in Files › ShaiCam › LUTs. Long-press a LUT for its input space or to delete it.")
+                Text("AirDrop .cube files to your phone, or add them in Files › Apparat › LUTs. Long-press a LUT for its input space or to delete it.")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.secondary)
                     .lineSpacing(3)

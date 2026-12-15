@@ -247,7 +247,7 @@ final class CameraController: NSObject, ObservableObject {
 
     func start() async {
         guard await AVCaptureDevice.requestAccess(for: .video) else {
-            await MainActor.run { self.errorMessage = "Camera access denied. Allow it in Settings › ShaiCam." }
+            await MainActor.run { self.errorMessage = "Camera access denied. Allow it in Settings › Apparat." }
             return
         }
         sessionQueue.async { [self] in

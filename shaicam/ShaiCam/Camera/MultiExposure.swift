@@ -123,7 +123,7 @@ final class MultiExposureCollector: NSObject, AVCapturePhotoCaptureDelegate {
             let times = list.map(\.time)
             let gaps = zip(times.dropFirst(), times).map { $0 - $1 }.filter { $0.isFinite && $0 >= 0 }
             let gapText = gaps.map { String(format: "%.2f", $0) }.joined(separator: ", ")
-            var note = "ShaiCam multiple exposure · \(list.count) × " + String(format: "%.2g s", interval)
+            var note = "Apparat multiple exposure · \(list.count) × " + String(format: "%.2g s", interval)
                 + " · " + blend.rawValue
             if !gaps.isEmpty { note += " (actual gaps \(gapText) s)" }
             if list.count < wanted { note += " · \(wanted - list.count) frame(s) missing" }
@@ -315,7 +315,7 @@ final class FreeMultiRun: NSObject, AVCapturePhotoCaptureDelegate {
         guard !state.list.isEmpty else { state.finished(.failure(state.error ?? CamError.developFailed)); return }
         let blend = self.blend, wanted = self.count, list = state.list, finished = state.finished
         developQueue.async {
-            var note = "ShaiCam multiple exposure · FREE · \(list.count) × · " + blend.rawValue
+            var note = "Apparat multiple exposure · FREE · \(list.count) × · " + blend.rawValue
             if list.count < wanted { note += " · stopped after \(list.count) of \(wanted)" }
             MatchDebug.log("multi " + note)
             guard let out = RawDeveloper.developFree(list, blend: blend, note: note), let heic = out.heic else {

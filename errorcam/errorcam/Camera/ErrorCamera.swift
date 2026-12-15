@@ -210,7 +210,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     func start() async {
         guard await AVCaptureDevice.requestAccess(for: .video) else {
-            await MainActor.run { self.errorMessage = "ERR camera access denied. Settings › errorcam" }
+            await MainActor.run { self.errorMessage = "ERR camera access denied. Settings › KORN" }
             return
         }
         sessionQueue.async { [self] in
