@@ -139,7 +139,7 @@ enum CamError: LocalizedError {
         case .rawUnavailable: "This camera can't shoot RAW, and multiple exposure needs RAW. Try another lens."
         case .noRawData: "The camera returned no RAW data."
         case .developFailed: "Couldn't develop the RAW file."
-        case .photosAccessDenied: "No access to Photos. Allow it in Settings › ShaiCam."
+        case .photosAccessDenied: "No access to Photos. Allow it in Settings › Apparat."
         }
     }
 }

@@ -5,7 +5,9 @@ import ImageIO
 /// Writes shots into Photos (in a "ShaiCam" album).
 /// RAW + HEIC is saved as one asset — the same pairing Photos uses for RAW+JPEG.
 enum PhotoSaver {
-    static let albumTitle = "ShaiCam"
+    static let albumTitle = "Apparat"
+    /// Album name before the 2026-12-15 rename; found and renamed so existing photos stay in the app.
+    static let oldAlbumTitle = "ShaiCam"
 
     /// Returns the new photo's identifier.
     @discardableResult
@@ -63,12 +65,25 @@ enum PhotoSaver {
 
     static func existingAlbum() -> PHAssetCollection? {
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "title = %@", albumTitle)
-        return PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: options).firstObject
+        options.predicate = NSPredicate(format: "title IN %@", [albumTitle, oldAlbumTitle])
+        let found = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: options)
+        var old: PHAssetCollection?
+        var current: PHAssetCollection?
+        found.enumerateObjects { c, _, _ in
+            if c.localizedTitle == albumTitle { current = current ?? c } else { old = old ?? c }
+        }
+        return current ?? old
     }
 
     private static func findOrCreateAlbum() async throws -> PHAssetCollection? {
-        if let album = existingAlbum() { return album }
+        if let album = existingAlbum() {
+            if album.localizedTitle == oldAlbumTitle {
+                try? await PHPhotoLibrary.shared().performChanges {
+                    PHAssetCollectionChangeRequest(for: album)?.title = albumTitle
+                }
+            }
+            return album
+        }
         var identifier: String?
         try await PHPhotoLibrary.shared().performChanges {
             identifier = PHAssetCollectionChangeRequest
@@ -84,7 +99,7 @@ enum PhotoSaver {
 @MainActor
 final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     enum Scope: String, CaseIterable, Identifiable {
-        case app = "ShaiCam", all = "All Photos"
+        case app = "Apparat", all = "All Photos"
         var id: String { rawValue }
     }
 

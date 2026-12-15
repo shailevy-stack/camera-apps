@@ -71,7 +71,7 @@ final class InputProfile {
     static func exportFiles() -> [URL] {
         let fm = FileManager.default
         let stamp = ISO8601DateFormatter().string(from: Date()).prefix(10)
-        let out = fm.temporaryDirectory.appendingPathComponent("ShaiCam RAW match \(stamp)", isDirectory: true)
+        let out = fm.temporaryDirectory.appendingPathComponent("Apparat RAW match \(stamp)", isDirectory: true)
         try? fm.removeItem(at: out)
         try? fm.createDirectory(at: out, withIntermediateDirectories: true)
         var urls: [URL] = []
@@ -91,7 +91,7 @@ final class InputProfile {
         let model = withUnsafeBytes(of: &info.machine) { raw in
             String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
         }
-        let note = (["ShaiCam RAW match export", "Phone: \(model)",
+        let note = (["Apparat RAW match export", "Phone: \(model)",
                      "iOS: \(UIDevice.current.systemVersion)", ""] + lines).joined(separator: "\n")
         let noteURL = out.appendingPathComponent("about.txt")
         if (try? note.write(to: noteURL, atomically: true, encoding: .utf8)) != nil, !urls.isEmpty {

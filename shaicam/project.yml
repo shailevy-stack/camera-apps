@@ -28,7 +28,7 @@ targets:
     info:
       path: ShaiCam/Info.plist
       properties:
-        CFBundleDisplayName: ShaiCam
+        CFBundleDisplayName: Apparat
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -36,9 +36,9 @@ targets:
         UIRequiresFullScreen: true
         UIStatusBarHidden: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSCameraUsageDescription: ShaiCam needs the camera to take photos.
-        NSPhotoLibraryUsageDescription: ShaiCam shows, favorites and saves your photos.
-        NSPhotoLibraryAddUsageDescription: ShaiCam saves your RAW and graded photos to Photos.
+        NSCameraUsageDescription: Apparat needs the camera to take photos.
+        NSPhotoLibraryUsageDescription: Apparat shows, favorites and saves your photos.
+        NSPhotoLibraryAddUsageDescription: Apparat saves your RAW and graded photos to Photos.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: false
         UTImportedTypeDeclarations:
