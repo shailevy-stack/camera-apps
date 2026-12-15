@@ -76,14 +76,6 @@ struct CameraView: View {
                         LevelOverlay()
                             .allowsHitTesting(false)
                     }
-                    if wbDragStart != nil {
-                        Text("\(Int((camera.temperature / 50).rounded()) * 50)K")
-                            .font(.system(size: 15, weight: .medium).monospacedDigit())
-                            .foregroundStyle(Theme.text)
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(Color.black.opacity(0.55), in: Capsule())
-                            .allowsHitTesting(false)
-                    }
                     // Always on (Shai, 2026-12-14): where focus really is — the centre, or the face focus
                     // follows (Face detection, 2026-12-15), until you tap; then the tapped spot (continuous
                     // there) until the next tap or a lens switch.
@@ -94,6 +86,8 @@ struct CameraView: View {
                             : nil
                         let p = focusMark ?? face ?? centre
                         FocusBracket(ev: camera.evBias, showEV: evDragStart != nil || camera.evBias != 0,
+                                     kelvin: Int((camera.temperature / 50).rounded()) * 50,
+                                     showWB: wbDragStart != nil || !camera.wbAuto,
                                      focusing: camera.isFocusing)
                             .position(p)
                             .animation(.easeOut(duration: 0.18), value: camera.facePoint)
@@ -653,6 +647,9 @@ private struct ExposureMeter: View {
 private struct FocusBracket: View {
     var ev: Float = 0
     var showEV = false
+    var kelvin = 5500
+    /// WB under the square (Shai, 2026-12-15), like EV beside it: while dragging, and whenever WB is manual.
+    var showWB = false
     var focusing = false
 
     var body: some View {
@@ -666,6 +663,17 @@ private struct FocusBracket: View {
                 .foregroundStyle(Theme.accent)
                 .shadow(color: .black.opacity(0.5), radius: 2)
                 .offset(x: 62)
+            }
+            if showWB {
+                HStack(spacing: 5) {
+                    Image(systemName: "thermometer.medium").font(.system(size: 11, weight: .light))
+                    Text("\(kelvin)K")
+                        .font(.system(size: 12, weight: .light).monospacedDigit())
+                }
+                .foregroundStyle(Theme.accent)
+                .shadow(color: .black.opacity(0.5), radius: 2)
+                .fixedSize()
+                .offset(y: 50)
             }
             ForEach(0..<4, id: \.self) { i in
                 Path { p in
