@@ -481,7 +481,7 @@ struct ProcessView: View {
                 SliderRow(title: "VIBRANCE", value: $model.recipe.vibrance)
                 SliderRow(title: "SATURATION", value: $model.recipe.saturation)
                 // 0 = off, 100 = a full negative; in between the highlights flip first (solarize).
-                SliderRow(title: "INVERT", value: $model.recipe.invert, range: 0...1)
+                SliderRow(title: "SOLARIZATION", value: $model.recipe.invert, range: 0...1)
                 HStack {
                     CapsLabel(text: "LOOK")
                     Spacer()
