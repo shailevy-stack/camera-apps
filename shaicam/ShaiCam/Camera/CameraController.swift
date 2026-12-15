@@ -375,6 +375,10 @@ final class CameraController: NSObject, ObservableObject {
 
     private func configurePhotoOutput() {
         photoOutput.maxPhotoQualityPrioritization = .balanced
+        // Shutter lag (Shai, 2026-12-15): take the photo from frames buffered just before the press, and
+        // let the next shot start while the last one is still processing, wherever the phone allows.
+        if photoOutput.isZeroShutterLagSupported { photoOutput.isZeroShutterLagEnabled = true }
+        if photoOutput.isResponsiveCaptureSupported { photoOutput.isResponsiveCaptureEnabled = true }
         let pro = photoOutput.isAppleProRAWSupported
         photoOutput.isAppleProRAWEnabled = pro && sessionRawMode == .proRAW
         if let d = device,
@@ -383,6 +387,9 @@ final class CameraController: NSObject, ObservableObject {
            }) {
             photoOutput.maxPhotoDimensions = best   // 48 MP where available
         }
+        let zsl = photoOutput.isZeroShutterLagSupported ? (photoOutput.isZeroShutterLagEnabled ? "on" : "off") : "not supported"
+        let responsive = photoOutput.isResponsiveCaptureSupported ? (photoOutput.isResponsiveCaptureEnabled ? "on" : "off") : "not supported"
+        MatchDebug.log("shutter: zero lag \(zsl) · responsive \(responsive) · \(sessionRawMode == .proRAW ? "ProRAW" : "sensor RAW")")
         if phoneHasProRAW == nil {
             phoneHasProRAW = pro
             // Phones without ProRAW (non-Pro iPhones) start in sensor RAW and never offer ProRAW.
@@ -1031,7 +1038,23 @@ final class CameraController: NSObject, ObservableObject {
         if let b = bridges[key] { return b }
         let b = InputProfile(key: key, defaultName: "\(look.rawValue)-\(mode.rawValue)")
         bridges[key] = b
+        storeLearnedShots(key, b.shots)
         return b
+    }
+
+    // Shutter lag (Shai, 2026-12-15): each shot needs to know how many shots the RAW match has learned,
+    // to decide whether it's a learning shot. Asking matchQueue made the press wait for the previous
+    // shot's learning to finish, so the count is kept here, readable at once from any queue.
+    private let learnedShotsLock = NSLock()
+    private var learnedShotsCache: [String: Int] = [:]
+
+    private func storeLearnedShots(_ key: String, _ n: Int) {
+        learnedShotsLock.lock(); learnedShotsCache[key] = n; learnedShotsLock.unlock()
+    }
+
+    private func learnedShots(look: BaseLook, mode: RawMode, kind: String) -> Int? {
+        learnedShotsLock.lock(); defer { learnedShotsLock.unlock() }
+        return learnedShotsCache["\(look.rawValue)-\(mode.rawValue)-\(kind)"]
     }
 
     private static let bridgeKinds = ["wide", "tele", "ultra", "front"]
@@ -1083,9 +1106,11 @@ final class CameraController: NSObject, ObservableObject {
             MatchDebug.log("input: shapes differ \(pe.size) vs \(de.size)"); return
         }
         guard let p = MatchSampler.sample(img), let d = MatchSampler.sample(developed), p.count == d.count else { return }
-        if !bridge(look: look, mode: mode, kind: kind).add(processed: p, developed: d) {
+        let b = bridge(look: look, mode: mode, kind: kind)
+        if !b.add(processed: p, developed: d) {
             MatchDebug.log("input: pair unusable (too dark?)")
         }
+        storeLearnedShots("\(look.rawValue)-\(mode.rawValue)-\(kind)", b.shots)
         publishBridge(look: baseLookSnapshot, mode: rawModeSnapshot)
     }
 
@@ -1093,7 +1118,11 @@ final class CameraController: NSObject, ObservableObject {
         let look = baseLook, mode = rawMode
         matchQueue.async { [self] in
             for m in [RawMode.proRAW, .bayer] {
-                for kind in Self.bridgeKinds { bridge(look: look, mode: m, kind: kind).reset() }
+                for kind in Self.bridgeKinds {
+                    let b = bridge(look: look, mode: m, kind: kind)
+                    b.reset()
+                    storeLearnedShots("\(look.rawValue)-\(m.rawValue)-\(kind)", b.shots)
+                }
             }
             publishBridge(look: look, mode: mode)
         }
@@ -1193,6 +1222,7 @@ final class CameraController: NSObject, ObservableObject {
         let zoom = currentZoom
         let heic = heicSize
         let flashWanted = flashOn
+        let pressed = CACurrentMediaTime()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         processingCount += 1
 
@@ -1252,8 +1282,15 @@ final class CameraController: NSObject, ObservableObject {
             // then every 10th).
             var learnMatch = false
             if !noRaw, look != .apple, device?.position != .front, zoom <= 1.001 {
-                var learned = 0
-                matchQueue.sync { learned = bridge(look: look, mode: mode, kind: kind).shots }
+                // Never wait on matchQueue here (shutter lag). Not loaded yet: load it in the background
+                // and treat this shot as a learning shot.
+                let learned: Int
+                if let n = learnedShots(look: look, mode: mode, kind: kind) {
+                    learned = n
+                } else {
+                    learned = 0
+                    matchQueue.async { [self] in _ = bridge(look: look, mode: mode, kind: kind) }
+                }
                 shotsSinceBridge += 1
                 if learned < InputProfile.maxShots || shotsSinceBridge >= 10 {
                     learnMatch = true
@@ -1322,8 +1359,13 @@ final class CameraController: NSObject, ObservableObject {
             let id = settings.uniqueID
             let processor = PhotoCaptureProcessor(
                 saveMode: save, options: options, developQueue: developQueue,
-                willCapture: { [weak self] in self?.blink() },
+                willCapture: { [weak self] in
+                    MatchDebug.log(String(format: "shutter: press → capture %.0f ms · %@%@", (CACurrentMediaTime() - pressed) * 1000,
+                                          mode == .proRAW ? "ProRAW" : "sensor RAW", learnMatch ? " · learning shot" : ""))
+                    self?.blink()
+                },
                 developed: { [weak self] thumb in
+                    MatchDebug.log(String(format: "shutter: press → developed %.0f ms", (CACurrentMediaTime() - pressed) * 1000))
                     DispatchQueue.main.async { if let thumb { self?.lastThumbnail = thumb } }
                 },
                 calibrate: { [weak self] base in
