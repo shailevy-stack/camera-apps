@@ -481,6 +481,14 @@ private struct TopBar: View {
             Button { displayRaw = display.next.rawValue } label: {
                 Image(systemName: display.icon)
                     .font(.system(size: 16, weight: .light))
+                    .overlay {
+                        // Lenses + info (Shai, 2026-12-15): the clear rectangle with a smaller one inside.
+                        if display == .text {
+                            RoundedRectangle(cornerRadius: 1)
+                                .stroke(lineWidth: 1)
+                                .frame(width: 9, height: 5.5)
+                        }
+                    }
                     .foregroundStyle(Color(hex: 0xBDBDBD))
                     .frame(width: 44, height: 44)
             }

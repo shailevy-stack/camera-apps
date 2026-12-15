@@ -20,7 +20,7 @@ enum DisplayMode: Int, CaseIterable {
         case .grid: "grid"
         case .level: "level"
         case .clear: "rectangle"
-        case .text: "textformat"
+        case .text: "rectangle"   // with a smaller rectangle inside, drawn in the top bar
         }
     }
 
