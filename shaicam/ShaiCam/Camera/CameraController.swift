@@ -1190,13 +1190,17 @@ final class CameraController: NSObject, ObservableObject {
         }
         for param in Param.allCases { setAuto(param) }
         focusAndExpose(atPortraitPoint: p)
+        // Always ProRAW (Shai, 2026-12-15): from sensor RAW the photo output switches to ProRAW for this
+        // shot and back once it's saved.
+        let pro = rawMode == .bayer && proRAWSupported
+        if pro { sessionQueue.async { [self] in setQuickProRAW(true) } }
         let started = Date()
         func waitThenShoot() {
             sessionQueue.asyncAfter(deadline: .now() + 0.15) { [self] in
                 let busy = device.map { $0.isAdjustingFocus || $0.isAdjustingExposure || $0.isAdjustingWhiteBalance } ?? false
                 if busy && Date().timeIntervalSince(started) < 1.2 { waitThenShoot(); return }
                 DispatchQueue.main.async {
-                    self.capture(saveOverride: .rawPlusGraded, single: true)
+                    self.capture(saveOverride: .rawPlusGraded, single: true, rawOverride: pro ? .proRAW : nil)
                     // Back to the settings as they were, once the frame is taken (auto shutters indoors
                     // rarely pass 1/4 s; 1 s leaves room).
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
@@ -1212,12 +1216,25 @@ final class CameraController: NSObject, ObservableObject {
     /// main: puts the settings back after a double-tap shot.
     private var restoreAfterQuickShot: (() -> Void)?
 
-    func capture(saveOverride: SaveMode? = nil, single: Bool = false) {
+    /// sessionQueue: the photo output is in ProRAW for a double-tap shot while the source is sensor RAW.
+    private var quickProRAW = false
+
+    /// sessionQueue: switch the photo output to ProRAW for a double-tap shot, or back to sensor RAW.
+    private func setQuickProRAW(_ on: Bool) {
+        guard configured, quickProRAW != on else { return }
+        quickProRAW = on
+        sessionRawMode = on ? .proRAW : rawModeSnapshot
+        session.beginConfiguration()
+        configurePhotoOutput()
+        session.commitConfiguration()
+    }
+
+    func capture(saveOverride: SaveMode? = nil, single: Bool = false, rawOverride: RawMode? = nil) {
         if multiCount > 1 && !single {
             if multiIsFree { captureFree() } else { captureMulti() }
             return
         }
-        let chosenMode = rawMode, chosenSave = saveOverride ?? saveMode, chosenLook = baseLook, grade = grade, angle = captureAngle
+        let chosenMode = rawOverride ?? rawMode, chosenSave = saveOverride ?? saveMode, chosenLook = baseLook, grade = grade, angle = captureAngle
         let recipe = self.look
         let zoom = currentZoom
         let heic = heicSize
@@ -1601,7 +1618,11 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     private func captureFinished(id: Int64?, result: Result<UIImage?, Error>) {
-        if let id { sessionQueue.async { self.inFlight[id] = nil } }
+        sessionQueue.async {
+            if let id { self.inFlight[id] = nil }
+            // A double-tap ProRAW shot is saved: back to sensor RAW.
+            if self.quickProRAW && self.inFlight.isEmpty { self.setQuickProRAW(false) }
+        }
         DispatchQueue.main.async {
             self.processingCount = max(0, self.processingCount - 1)
             switch result {
