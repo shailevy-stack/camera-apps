@@ -62,7 +62,7 @@ enum CamError: LocalizedError {
         case .rawUnavailable: "ERR sensor RAW not available on this camera"
         case .noRawData: "ERR the camera returned no RAW data"
         case .developFailed: "ERR develop failed"
-        case .photosAccessDenied: "ERR no access to Photos. Settings › errorcam"
+        case .photosAccessDenied: "ERR no access to Photos. Settings › KORN"
         case .busy: "ERR still exposing"
         }
     }

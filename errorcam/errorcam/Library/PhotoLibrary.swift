@@ -7,7 +7,9 @@ import UniformTypeIdentifiers
 /// The developed JPEG (plus, if kept, the DNG as one asset — the same pairing Photos uses for RAW+JPEG).
 /// For a stack, the DNG is its first frame.
 enum PhotoSaver {
-    static let albumTitle = "errorcam"
+    static let albumTitle = "KORN"
+    /// Album name before the 2026-12-15 rename; found and renamed so existing photos stay in the app.
+    static let oldAlbumTitle = "errorcam"
 
     /// Returns the new photo's identifier.
     @discardableResult
@@ -42,12 +44,25 @@ enum PhotoSaver {
 
     static func existingAlbum() -> PHAssetCollection? {
         let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "title = %@", albumTitle)
-        return PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: options).firstObject
+        options.predicate = NSPredicate(format: "title IN %@", [albumTitle, oldAlbumTitle])
+        let found = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: options)
+        var old: PHAssetCollection?
+        var current: PHAssetCollection?
+        found.enumerateObjects { c, _, _ in
+            if c.localizedTitle == albumTitle { current = current ?? c } else { old = old ?? c }
+        }
+        return current ?? old
     }
 
     private static func findOrCreateAlbum() async throws -> PHAssetCollection? {
-        if let album = existingAlbum() { return album }
+        if let album = existingAlbum() {
+            if album.localizedTitle == oldAlbumTitle {
+                try? await PHPhotoLibrary.shared().performChanges {
+                    PHAssetCollectionChangeRequest(for: album)?.title = albumTitle
+                }
+            }
+            return album
+        }
         var identifier: String?
         try await PHPhotoLibrary.shared().performChanges {
             identifier = PHAssetCollectionChangeRequest
@@ -63,7 +78,7 @@ enum PhotoSaver {
 @MainActor
 final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
     enum Scope: String, CaseIterable, Identifiable {
-        case app = "errorcam", all = "all"
+        case app = "KORN", all = "all"
         var id: String { rawValue }
     }
 
@@ -181,7 +196,7 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         stamp.dateFormat = "yyyyMMdd_HHmmss"
         var used = Set<String>()
         let names: [String] = assets.map { a in
-            let base = "errorcam_" + stamp.string(from: a.creationDate ?? Date())
+            let base = "KORN_" + stamp.string(from: a.creationDate ?? Date())
             var name = base
             var n = 2
             while used.contains(name) { name = "\(base)_\(n)"; n += 1 }

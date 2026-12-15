@@ -90,7 +90,8 @@ enum EditPipeline {
         let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
         let dngExif = dngProps[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
         let note = exif[kCGImagePropertyExifUserComment as String] as? String ?? ""
-        let fromErrorcam = note.hasPrefix("errorcam")
+        // Notes start "KORN" since the 2026-12-15 rename, "errorcam" before.
+        let fromErrorcam = note.hasPrefix("KORN") || note.hasPrefix("errorcam")
 
         // The push actually applied: "gain" in notes since 2026-12-13 (where "push" is the PUSH asked for),
         // "push" in older notes (which called the asked value "depth").

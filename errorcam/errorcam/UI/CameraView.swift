@@ -193,7 +193,7 @@ private struct Header: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("errorcam").font(Mono.font(17, bold: true)).foregroundStyle(Theme.text)
+            Text("KORN").font(Mono.font(17, bold: true)).foregroundStyle(Theme.text)
             Text("v\(Self.version) LAB").font(Mono.font(10)).foregroundStyle(Theme.secondary)
             Spacer()
             Text(camera.sceneK == nil ? "METERING…" : sceneText)
