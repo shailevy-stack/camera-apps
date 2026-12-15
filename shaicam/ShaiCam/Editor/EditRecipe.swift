@@ -56,6 +56,12 @@ struct EditRecipe: Codable, Equatable {
     /// Straighten, after the quarter turns: degrees, positive = clockwise, −45…45. The picture is
     /// cropped in automatically to the largest rectangle of the same shape (no empty corners).
     var straighten: Double = 0
+    // Lens (Shai, 2026-12-15). The profile and distortion are per photo (each lens differs) and never part
+    // of a preset; vignette can travel in one.
+    /// RAW only: Apple's lens correction carried in the DNG. nil = Core Image's own default for the file.
+    var lensProfile: Bool? = nil
+    var vignette: Double = 0                   // -1...1: below 0 darkens the corners, above 0 lifts them
+    var distortion: Double = 0                 // -1...1: above 0 straightens barrel, below 0 pincushion
     /// The look (preset or LUT) a photo was shot with — for display only.
     var lookName: String? = nil
     // As shot — set by the camera at the shutter press, not by a slider: the exposure the develop was
@@ -119,6 +125,7 @@ struct EditRecipe: Codable, Equatable {
         r.mistAmount *= k
         r.sharpness *= k
         r.smartHDR = 1 + (r.smartHDR - 1) * k       // neutral is Apple's full amount
+        r.vignette *= k
         return r
     }
 
@@ -137,6 +144,8 @@ struct EditRecipe: Codable, Equatable {
         r.rotation = 0
         r.mirrored = false
         r.straighten = 0
+        r.lensProfile = nil
+        r.distortion = 0
         r.baseExposure = 0
         r.baseHighlights = 0
         r.noiseReduction = nil
@@ -232,6 +241,9 @@ extension EditRecipe {
         cropAspect = (try? c.decodeIfPresent(String.self, forKey: .cropAspect)) ?? nil
         noiseReduction = (try? c.decodeIfPresent(Double.self, forKey: .noiseReduction)) ?? nil
         colorNoiseReduction = (try? c.decodeIfPresent(Double.self, forKey: .colorNoiseReduction)) ?? nil
+        lensProfile = (try? c.decodeIfPresent(Bool.self, forKey: .lensProfile)) ?? nil
+        vignette = v(.vignette, d.vignette)
+        distortion = v(.distortion, d.distortion)
     }
 }
 
@@ -253,7 +265,7 @@ struct EditPreset: Codable, Identifiable, Equatable {
 /// so applying it leaves everything else on the photo alone (like Lightroom's preset checkboxes).
 enum PresetGroup: String, CaseIterable {
     case profile, whiteBalance, exposure, contrast, highlights, shadows, whites, blacks
-    case vibrance, saturation, curves, splitToning, mist, sharpening, smartHDR
+    case vibrance, saturation, curves, splitToning, mist, sharpening, smartHDR, vignette
 
     var label: String {
         switch self {
@@ -272,6 +284,7 @@ enum PresetGroup: String, CaseIterable {
         case .mist: "Mist"
         case .sharpening: "Sharpening"
         case .smartHDR: "Smart HDR"
+        case .vignette: "Vignette"
         }
     }
 
@@ -293,6 +306,7 @@ enum PresetGroup: String, CaseIterable {
         case .mist: return r.mistAmount > 0
         case .sharpening: return r.sharpness != 0
         case .smartHDR: return r.smartHDR != n.smartHDR
+        case .vignette: return r.vignette != n.vignette
         }
     }
 
@@ -315,6 +329,7 @@ enum PresetGroup: String, CaseIterable {
         case .mist: r.mistAmount = p.mistAmount; r.mistWhite = p.mistWhite; r.mistSize = p.mistSize
         case .sharpening: r.sharpness = p.sharpness; r.sharpRadius = p.sharpRadius
         case .smartHDR: r.smartHDR = p.smartHDR
+        case .vignette: r.vignette = p.vignette
         }
     }
 
