@@ -162,7 +162,17 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
       - run: pip install --quiet pyjwt cryptography
+      - name: What to Test from this app's own latest commit
+        # A push can carry commits for both apps; the head commit may be the other app's.
+        run: |
+          {
+            echo 'APP_WHATS_NEW<<WHATS_NEW_EOF'
+            git log -1 --format=%B -- "${{ inputs.folder }}"
+            echo 'WHATS_NEW_EOF'
+          } >> "$GITHUB_ENV"
       - name: Distribute to Testers
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -170,7 +180,7 @@ jobs:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           BUNDLE_ID: ${{ inputs.bundle }}
           BUILD_NUMBER: ${{ needs.testflight.outputs.build }}
-          WHATS_NEW: ${{ github.event.head_commit.message }}
+          WHATS_NEW: ${{ env.APP_WHATS_NEW || github.event.head_commit.message }}
         run: |
           export KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           printf '%s\n' "$ASC_KEY_P8" > "$KEY_PATH"
