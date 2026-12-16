@@ -75,7 +75,7 @@ enum PhotoSaver {
         return current ?? old
     }
 
-    private static func findOrCreateAlbum() async throws -> PHAssetCollection? {
+    static func findOrCreateAlbum() async throws -> PHAssetCollection? {
         if let album = existingAlbum() {
             if album.localizedTitle == oldAlbumTitle {
                 try? await PHPhotoLibrary.shared().performChanges {
@@ -151,13 +151,35 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         }, completionHandler: nil)
     }
 
+    /// The app's own Recently Deleted (Shai, 2026-12-16): the last 10 photos deleted here.
+    let trash = TrashStore()
+    /// The app's own files for a photo (its edit…), kept with it in Recently Deleted.
+    var trashExtras: (String) -> [String: URL] = { _ in [:] }
+    /// A restored photo's files, under its new id.
+    var trashRestored: ([String: URL], String) -> Void = { _, _ in }
+
     /// Photos shows its own confirmation dialog (once for all of them). `done` runs on the main thread.
+    /// A copy goes to the app's Recently Deleted first; a cancelled delete drops it again.
     func delete(_ assets: [PHAsset], done: ((Bool) -> Void)? = nil) {
-        PHPhotoLibrary.shared().performChanges({
-            PHAssetChangeRequest.deleteAssets(assets as NSArray)
-        }, completionHandler: { ok, _ in
-            Task { @MainActor in done?(ok) }
-        })
+        Task { @MainActor in
+            let kept = await trash.keep(assets, extras: trashExtras)
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.deleteAssets(assets as NSArray)
+            }, completionHandler: { ok, _ in
+                Task { @MainActor in
+                    if !ok { self.trash.discard(kept) }
+                    done?(ok)
+                }
+            })
+        }
+    }
+
+    /// Back into Photos and the app's album.
+    func restore(_ item: TrashStore.Item) async -> Bool {
+        let album = try? await PhotoSaver.findOrCreateAlbum()
+        let ok = (try? await trash.restore(item, album: album, restoreExtras: trashRestored)) != nil
+        reload()
+        return ok
     }
 
     func hasRaw(_ asset: PHAsset) -> Bool {

@@ -1,4 +1,5 @@
 import SwiftUI
+import Photos
 import AVKit
 
 struct CameraView: View {
@@ -246,6 +247,8 @@ struct CameraView: View {
             camera.onShotSaved = { [edits] id, info in
                 MainActor.assumeIsolated { edits.saveShotInfo(info, for: id) }
             }
+            gallery.trashExtras = { [edits] id in edits.trashFiles(for: id) }
+            gallery.trashRestored = { [edits] files, id in edits.adoptTrashFiles(files, for: id) }
         }
         .onChange(of: luts.selectedID) { _, id in      // picked in the LUT manager
             edits.selectedLook = id.map { "l:\($0)" } ?? "none"
@@ -896,6 +899,11 @@ private struct BottomBar: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .accessibilityLabel("Open gallery")
+                // The photo behind the thumbnail was deleted: show the newest one left (or none).
+                .onChange(of: gallery.assets.first?.localIdentifier) { old, _ in
+                    guard let old, PHAsset.fetchAssets(withLocalIdentifiers: [old], options: nil).count == 0 else { return }
+                    camera.clearThumbnail()
+                }
                 Spacer(minLength: 6)
                 FlashButton()
                 Spacer(minLength: 6)

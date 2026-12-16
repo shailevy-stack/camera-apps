@@ -485,6 +485,33 @@ final class EditStore: ObservableObject {
         revision += 1
     }
 
+    /// Recently Deleted (Shai, 2026-12-16): this photo's edit, preview and shot record, by name.
+    func trashFiles(for assetID: String) -> [String: URL] {
+        var out: [String: URL] = [:]
+        let fm = FileManager.default
+        let candidates: [(String, URL)] = [("edit.json", url(for: assetID)), ("preview.jpg", previewURL(for: assetID)),
+                                           ("shot.json", shotURL(for: assetID))]
+        for (name, file) in candidates where fm.fileExists(atPath: file.path) { out[name] = file }
+        return out
+    }
+
+    /// A restored photo gets its edit, preview and shot record back under its new id.
+    func adoptTrashFiles(_ files: [String: URL], for assetID: String) {
+        let fm = FileManager.default
+        for (name, src) in files {
+            let dest: URL
+            switch name {
+            case "edit.json": dest = url(for: assetID)
+            case "preview.jpg": dest = previewURL(for: assetID)
+            case "shot.json": dest = shotURL(for: assetID)
+            default: continue
+            }
+            try? fm.removeItem(at: dest)
+            try? fm.copyItem(at: src, to: dest)
+        }
+        revision += 1
+    }
+
     func remove(_ assetID: String) {
         try? FileManager.default.removeItem(at: shotURL(for: assetID))
         try? FileManager.default.removeItem(at: url(for: assetID))

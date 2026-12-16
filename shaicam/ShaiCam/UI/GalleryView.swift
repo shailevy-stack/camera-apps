@@ -29,6 +29,7 @@ struct GalleryView: View {
     /// Photos waiting for the format answer (asked when any has a RAW).
     @State private var shareAsk: [PHAsset] = []
     @State private var askingShare = false
+    @State private var showTrash = false
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -81,6 +82,7 @@ struct GalleryView: View {
                         .foregroundStyle(Theme.secondary)
                         .padding(.top, 80)
                 }
+                if !selecting { RecentlyDeletedRow(trash: gallery.trash) { showTrash = true } }
             }
 
             if selecting { actionBar }
@@ -116,6 +118,9 @@ struct GalleryView: View {
         .sheet(item: $share) { items in
             ShareSheet(items: items.urls)
                 .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showTrash) {
+            RecentlyDeletedView(trash: gallery.trash).environmentObject(gallery)
         }
         .confirmationDialog("Share as", isPresented: $askingShare, titleVisibility: .visible) {
             Button("Picture (\(BatchEdits.pictureFormat.rawValue))") { prepareShare(shareAsk, as: .picture(BatchEdits.pictureFormat)) }
@@ -708,4 +713,116 @@ private struct ZoomableAssetView: View {
 struct ProcessTarget: Identifiable {
     let asset: PHAsset
     var id: String { asset.localIdentifier }
+}
+
+// MARK: - Recently Deleted (Shai, 2026-12-16)
+
+private struct RecentlyDeletedRow: View {
+    @ObservedObject var trash: TrashStore
+    let open: () -> Void
+
+    var body: some View {
+        if !trash.items.isEmpty {
+            Button(action: open) {
+                HStack(spacing: 8) {
+                    Image(systemName: "trash").font(.system(size: 13, weight: .light))
+                    CapsLabel(text: "RECENTLY DELETED", color: Theme.text)
+                    Text("\(trash.items.count)").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                }
+                .foregroundStyle(Theme.text)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
+        }
+    }
+}
+
+/// The last 10 photos deleted in Apparat: restore them to Photos, or delete Apparat's copy for good.
+struct RecentlyDeletedView: View {
+    @ObservedObject var trash: TrashStore
+    @EnvironmentObject private var gallery: GalleryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var picked: TrashStore.Item?
+    @State private var askAll = false
+    @State private var busy = false
+    @State private var toast: String?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                CapsLabel(text: "RECENTLY DELETED", color: Theme.text)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.text)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 52)
+            Text("The last \(TrashStore.limit) photos deleted in Apparat. Restore puts one back in Photos and the Apparat album. Photos also keeps deleted photos in its own Recently Deleted.")
+                .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16).padding(.bottom, 10)
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 2) {
+                    ForEach(trash.items) { item in
+                        ZStack {
+                            Theme.surface
+                            if let img = trash.thumbnail(item) {
+                                Image(uiImage: img).resizable().scaledToFill()
+                            }
+                        }
+                        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                        .clipped()
+                        .contentShape(Rectangle())
+                        .onTapGesture { picked = item }
+                    }
+                }
+                if trash.items.isEmpty {
+                    Text("Nothing here.").font(.system(size: 13)).foregroundStyle(Theme.secondary).padding(.top, 80)
+                }
+            }
+            if !trash.items.isEmpty {
+                Button("Delete all for good") { askAll = true }
+                    .font(.system(size: 14)).foregroundStyle(Theme.accent)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+            }
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .disabled(busy)
+        .overlay { if busy { ProgressView().tint(Theme.text) } }
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast).font(.system(size: 12)).foregroundStyle(Theme.text)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Theme.raised, in: Capsule())
+                    .padding(.bottom, 70)
+                    .task(id: toast) { try? await Task.sleep(for: .seconds(2.5)); self.toast = nil }
+            }
+        }
+        .confirmationDialog("Deleted photo", isPresented: Binding(get: { picked != nil }, set: { if !$0 { picked = nil } }),
+                            titleVisibility: .hidden, presenting: picked) { item in
+            Button("Restore") {
+                busy = true
+                Task {
+                    let ok = await gallery.restore(item)
+                    busy = false
+                    toast = ok ? "Restored" : "Couldn't restore this photo"
+                }
+            }
+            Button("Delete for good", role: .destructive) { trash.deleteForever(item) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Delete all \(trash.items.count) for good?", isPresented: $askAll, titleVisibility: .visible) {
+            Button("Delete all", role: .destructive) { trash.deleteAllForever() }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
 }

@@ -125,6 +125,9 @@ final class CameraController: NSObject, ObservableObject {
     private var phoneHasProRAW: Bool?
     @Published private(set) var processingCount = 0
     @Published private(set) var lastThumbnail: UIImage?
+    /// The library's newest photo was deleted (Shai, 2026-12-16): drop the thumbnail of the last shot, so the
+    /// viewfinder shows the newest photo still there.
+    func clearThumbnail() { lastThumbnail = nil }
     @Published private(set) var shutterBlink = false
     @Published var errorMessage: String?
     /// Luminance histogram of the graded preview, 0...1 per bin.

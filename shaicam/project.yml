@@ -18,6 +18,9 @@ targets:
         excludes: ["Resources/**"]
       - path: ShaiCam/Resources/LUTs
         buildPhase: resources
+      # Built-in RAW match (Shai's iPhone 18 Pro, main camera, 2026-12-16)
+      - path: ShaiCam/Resources/RawMatch
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ws.shai.cam
