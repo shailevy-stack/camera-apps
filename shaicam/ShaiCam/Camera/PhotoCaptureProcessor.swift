@@ -85,8 +85,8 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
 
         let saveMode = saveMode
         var options = options
-        if dngMirrored { options.mirror = false }   // the DNG is already mirrored (Apple-look path keeps it… below)
-        let processedOptions = self.options
+        if dngMirrored { options.mirror = false }   // the DNG already carries the mirror
+        let processedOptions = self.options   // the processed photo still needs it
         let dng = dng, rawMetadata = rawMetadata, processed = processed, processedMetadata = processedMetadata
         let developed = developed, completion = completion, calibrate = calibrate, rawSaved = rawSaved
         let shotSaved = shotSaved
