@@ -688,30 +688,51 @@ private struct TrashButton: View {
     }
 }
 
-/// The last 10 photos deleted in KORN: [RESTORE] to Photos, or [DELETE] KORN's copy for good.
+/// The last 10 photos deleted in KORN: restore them to the library, or delete KORN's copy forever.
+/// Select mode like the library (Shai, 2026-12-16): Select or a long press, All / None, then restore or
+/// delete forever.
 struct RecentlyDeletedView: View {
     @ObservedObject var trash: TrashStore
     @EnvironmentObject private var gallery: GalleryModel
     @Environment(\.dismiss) private var dismiss
     @State private var picked: TrashStore.Item?
-    @State private var askAll = false
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var askForever = false
     @State private var busy = false
     @State private var message: String?
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+    private var chosen: [TrashStore.Item] { trash.items.filter { selected.contains($0.id) } }
+    private var allSelected: Bool { !trash.items.isEmpty && selected.count == trash.items.count }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                CapsLabel(text: "RECENTLY DELETED", color: Theme.text)
-                Spacer()
-                Button("[DONE]") { dismiss() }
-                    .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
-                    .frame(minWidth: 44, minHeight: 44)
+                if selecting {
+                    Button("[CANCEL]") { selecting = false; selected = [] }
+                        .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text).frame(minWidth: 44, minHeight: 44)
+                    Spacer()
+                    CapsLabel(text: "\(selected.count) SELECTED", color: Theme.text)
+                    Spacer()
+                    Button(allSelected ? "[NONE]" : "[ALL]") {
+                        selected = allSelected ? [] : Set(trash.items.map(\.id))
+                    }
+                    .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text).frame(minWidth: 44, minHeight: 44)
+                } else {
+                    CapsLabel(text: "RECENTLY DELETED", color: Theme.text)
+                    Spacer()
+                    Button("[SELECT]") { selecting = true }
+                        .font(Mono.font(12, bold: true)).foregroundStyle(trash.items.isEmpty ? Theme.secondary : Theme.text)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .disabled(trash.items.isEmpty)
+                    Button("[DONE]") { dismiss() }
+                        .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text).frame(minWidth: 44, minHeight: 44)
+                }
             }
             .padding(.horizontal, 16)
             .frame(height: 52)
-            Text("THE LAST \(TrashStore.limit) PHOTOS DELETED IN KORN. RESTORE PUTS ONE BACK IN PHOTOS AND THE KORN ALBUM. PHOTOS ALSO KEEPS DELETED PHOTOS IN ITS OWN RECENTLY DELETED.")
+            Text("SEPARATE FROM THE IPHONE'S RECENTLY DELETED. THE LAST \(TrashStore.limit) PHOTOS YOU DELETED IN KORN.")
                 .font(Mono.font(10)).foregroundStyle(Theme.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16).padding(.bottom, 10)
@@ -726,51 +747,84 @@ struct RecentlyDeletedView: View {
                         }
                         .aspectRatio(3.0 / 4.0, contentMode: .fit)
                         .clipped()
+                        .overlay { if selecting { SelectionMark(on: selected.contains(item.id)) } }
                         .contentShape(Rectangle())
-                        .onTapGesture { picked = item }
+                        .onTapGesture {
+                            if selecting {
+                                if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
+                            } else {
+                                picked = item
+                            }
+                        }
+                        .onLongPressGesture {
+                            if !selecting { selecting = true; selected = [item.id] }
+                        }
                     }
                 }
                 if trash.items.isEmpty {
-                    Text("EMPTY").font(Mono.font(13)).foregroundStyle(Theme.secondary).padding(.top, 80)
+                    Text("EMPTY").font(Mono.font(10)).foregroundStyle(Theme.secondary).padding(.top, 80)
                 }
             }
-            if !trash.items.isEmpty {
-                Button("[DELETE ALL FOR GOOD]") { askAll = true }
-                    .font(Mono.font(12, bold: true)).foregroundStyle(Theme.accent)
-                    .frame(maxWidth: .infinity, minHeight: 52)
+            if selecting {
+                HStack(spacing: 0) {
+                    Button("[RESTORE]") { restore(chosen) }
+                        .font(Mono.font(11, bold: true)).foregroundStyle(selected.isEmpty ? Theme.secondary : Theme.text)
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .disabled(selected.isEmpty)
+                    Button("[DELETE FOREVER]") { askForever = true }
+                        .font(Mono.font(11, bold: true)).foregroundStyle(selected.isEmpty ? Theme.secondary : Theme.accent)
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .disabled(selected.isEmpty)
+                }
+                .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
             }
         }
         .background(Theme.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .disabled(busy)
         .overlay { if busy { ProgressView().tint(Theme.text) } }
-        .overlay(alignment: .top) {
+        .overlay(alignment: .bottom) {
             if let m = message {
-                Text(m)
-                    .font(Mono.font(12, bold: true))
-                    .foregroundStyle(Theme.bg)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(m.hasPrefix("ERR") ? Theme.accent : Theme.text)
-                    .padding(.top, 60)
+                Text(m).font(Mono.font(10)).foregroundStyle(Theme.text)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Theme.raised)
+                    .padding(.bottom, 70)
                     .task(id: m) { try? await Task.sleep(for: .seconds(2.5)); message = nil }
             }
         }
-        .confirmationDialog("DELETED PHOTO", isPresented: Binding(get: { picked != nil }, set: { if !$0 { picked = nil } }),
+        .onChange(of: trash.items.map(\.id)) { _, ids in
+            selected.formIntersection(ids)
+            if ids.isEmpty { selecting = false }
+        }
+        .confirmationDialog("RECENTLY DELETED", isPresented: Binding(get: { picked != nil }, set: { if !$0 { picked = nil } }),
                             titleVisibility: .hidden, presenting: picked) { item in
-            Button("RESTORE") {
-                busy = true
-                Task {
-                    let ok = await gallery.restore(item)
-                    busy = false
-                    message = ok ? "RESTORED" : "ERR could not restore"
-                }
-            }
-            Button("DELETE FOR GOOD", role: .destructive) { trash.deleteForever(item) }
+            Button("RESTORE") { restore([item]) }
+            Button("DELETE FOREVER", role: .destructive) { trash.deleteForever(item) }
             Button("Cancel", role: .cancel) {}
         }
-        .confirmationDialog("DELETE ALL \(trash.items.count) FOR GOOD?", isPresented: $askAll, titleVisibility: .visible) {
-            Button("DELETE ALL", role: .destructive) { trash.deleteAllForever() }
+        .confirmationDialog(selected.count == 1 ? "DELETE FOREVER?" : "DELETE FOREVER: \(selected.count)?",
+                            isPresented: $askForever, titleVisibility: .visible) {
+            Button("DELETE FOREVER", role: .destructive) {
+                chosen.forEach { trash.deleteForever($0) }
+                selected = []
+                selecting = false
+            }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func restore(_ items: [TrashStore.Item]) {
+        guard !items.isEmpty else { return }
+        busy = true
+        Task {
+            var done = 0
+            for item in items { if await gallery.restore(item) { done += 1 } }
+            busy = false
+            selected = []
+            selecting = false
+            message = done == items.count
+                ? (done == 1 ? "RESTORED" : String(format: "RESTORED %d", done))
+                : "ERR could not restore"
         }
     }
 }
