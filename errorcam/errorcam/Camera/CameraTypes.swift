@@ -9,7 +9,7 @@ enum Control: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .depth: "PUSH"     // was DEPTH (Shai, 2026-12-13: push is the accurate term)
-        case .shutter: "SHUTTER"
+        case .shutter: "SHUTTER · ISO"   // the shutter trades against ISO at PUSH's exposure (Shai, 2026-12-16)
         case .ev: "EXP.COMP"
         }
     }

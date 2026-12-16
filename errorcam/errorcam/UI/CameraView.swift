@@ -284,19 +284,6 @@ private struct Telemetry: View {
                 .buttonStyle(.plain)
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            // Viewfinder (Shai, 2026-12-16): LOOK SIM approximates the result (the push's grit on the live
-            // video); LIVE is the plain live video. Tap to switch.
-            Button { camera.finderSim.toggle() } label: {
-                Text(camera.finderSim ? "[LOOK SIM]" : "[LIVE]")
-                    .font(Mono.font(11, bold: true))
-                    .foregroundStyle(camera.finderSim ? Theme.text : Theme.secondary)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(camera.finderSim ? "Viewfinder: look simulation" : "Viewfinder: live")
-        }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
     }
@@ -353,7 +340,7 @@ private struct ViewfinderOverlay: View {
         }
     }
 
-    private var liveText: String { "VIEWFINDER" }
+    private var liveText: String { "LIVE VIEW" }   // was VIEWFINDER (Shai, 2026-12-16)
 }
 
 private struct Histogram: View {
@@ -392,21 +379,32 @@ private struct ControlCells: View {
     @EnvironmentObject private var camera: ErrorCamera
     @Binding var active: Control
 
+    /// SHUTTER · ISO gets one and a half times the room (Shai, 2026-12-16).
+    private func weight(_ c: Control) -> CGFloat { c == .shutter ? 1.5 : 1 }
+
     var body: some View {
+        GeometryReader { geo in
+        let total = Control.allCases.reduce(CGFloat(0)) { $0 + weight($1) }
+        let unit = (geo.size.width - CGFloat(Control.allCases.count - 1)) / total
         HStack(spacing: 0) {
             ForEach(Control.allCases) { c in
                 let on = active == c
                 Button { active = c } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         CapsLabel(text: c.title, color: on ? Theme.accent : Theme.secondary)
-                        Text(camera.valueText(c))
-                            .font(Mono.font(19, bold: true))
-                            .foregroundStyle(camera.isDefault(c) && c != .depth ? Theme.muted : Theme.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                        if c == .shutter {
+                            shutterISO
+                        } else {
+                            Text(camera.valueText(c))
+                                .font(Mono.font(19, bold: true))
+                                .foregroundStyle(camera.isDefault(c) && c != .depth ? Theme.muted : Theme.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
                     }
                     .padding(.leading, 14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .frame(width: unit * weight(c), alignment: .leading)
+                    .frame(maxHeight: .infinity, alignment: .leading)
                     .background(on ? Theme.surface : Color.clear)
                     .overlay(alignment: .top) {
                         Rectangle().fill(on ? Theme.accent : Color.clear).frame(height: 2)
@@ -419,8 +417,31 @@ private struct ControlCells: View {
                 }
             }
         }
+        }
         .frame(height: 54)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+
+    /// The shutter and the ISO the next shot gets, moving together: "1/125 · 800". On AUTO the shutter
+    /// KORN picked, marked A. A stack shows each frame's ISO.
+    private var shutterISO: some View {
+        let auto = camera.shutter == nil
+        let shutter = camera.shutter.map(ErrorCamera.shutterText)
+            ?? camera.plan.map { "A " + ErrorCamera.shutterText($0.duration) } ?? "AUTO"
+        let iso = camera.plan.map { ErrorCamera.isoText($0.iso) }
+        return HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(shutter)
+                .font(Mono.font(19, bold: true))
+                .foregroundStyle(auto ? Theme.muted : Theme.text)
+            if let iso {
+                Text(" · ").font(Mono.font(13)).foregroundStyle(Theme.secondary)
+                Text(iso)
+                    .font(Mono.font(19, bold: true))
+                    .foregroundStyle(auto ? Theme.muted : Theme.text)
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.6)
     }
 }
 
@@ -471,6 +492,8 @@ private struct Dial: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
     }
 
+    private var isoUnderIndex: String? { camera.plan.map { "ISO " + ErrorCamera.isoText($0.iso) } }
+
     private var resetTitle: String {
         switch control {
         case .depth: "P0"
@@ -504,6 +527,13 @@ private struct Dial: View {
             index.move(to: CGPoint(x: mid, y: 2))
             index.addLine(to: CGPoint(x: mid, y: 26))
             ctx.stroke(index, with: .color(Theme.accent), lineWidth: 2)
+            // SHUTTER · ISO: the ISO that goes with the shutter under the index, live while dragging.
+            if control == .shutter, let iso = isoUnderIndex {
+                let r = CGRect(x: mid - 34, y: 28, width: 68, height: 14)
+                ctx.fill(Path(r), with: .color(Theme.bg))
+                ctx.draw(Text(iso).font(Mono.font(10, bold: true)).foregroundStyle(Theme.accent),
+                         at: CGPoint(x: mid, y: 35))
+            }
         }
         .frame(height: 44)
         .mask(LinearGradient(colors: [.clear, .black, .black, .clear], startPoint: .leading, endPoint: .trailing))
