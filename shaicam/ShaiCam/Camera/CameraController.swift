@@ -127,7 +127,9 @@ final class CameraController: NSObject, ObservableObject {
     @Published private(set) var lastThumbnail: UIImage?
     /// The library's newest photo was deleted (Shai, 2026-12-16): drop the thumbnail of the last shot, so the
     /// viewfinder shows the newest photo still there.
-    func clearThumbnail() { lastThumbnail = nil }
+    func clearThumbnail() { lastThumbnail = nil; lastShotID = nil }
+    /// The photo behind `lastThumbnail` once it's saved, so the thumbnail can follow that photo's delete.
+    @Published private(set) var lastShotID: String?
     @Published private(set) var shutterBlink = false
     @Published var errorMessage: String?
     /// Luminance histogram of the graded preview, 0...1 per bin.
@@ -1388,7 +1390,7 @@ final class CameraController: NSObject, ObservableObject {
                 },
                 developed: { [weak self] thumb in
                     MatchDebug.log(String(format: "shutter: press → developed %.0f ms", (CACurrentMediaTime() - pressed) * 1000))
-                    DispatchQueue.main.async { if let thumb { self?.lastThumbnail = thumb } }
+                    DispatchQueue.main.async { if let thumb { self?.lastThumbnail = thumb; self?.lastShotID = nil } }
                 },
                 calibrate: { [weak self] base in
                     guard let self, let previewSample else { return }
@@ -1414,7 +1416,10 @@ final class CameraController: NSObject, ObservableObject {
                 shotSaved: { [weak self] assetID in
                     let info = ShotInfo(source: wantRaw ? (mode == .proRAW ? "ProRAW" : "Sensor RAW") : nil,
                                         look: recipe.lookName)
-                    DispatchQueue.main.async { self?.onShotSaved?(assetID, info) }
+                    DispatchQueue.main.async {
+                        self?.lastShotID = assetID
+                        self?.onShotSaved?(assetID, info)
+                    }
                 },
                 completion: { [weak self] result in self?.captureFinished(id: id, result: result) })
             if let shotDevice = device?.uniqueID {
@@ -1636,7 +1641,7 @@ final class CameraController: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.processingCount = max(0, self.processingCount - 1)
             switch result {
-            case .success(let thumb): if let thumb { self.lastThumbnail = thumb }
+            case .success(let thumb): if let thumb { self.lastThumbnail = thumb; self.lastShotID = nil }
             case .failure(let error): self.errorMessage = error.localizedDescription
             }
         }

@@ -151,6 +151,9 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         }, completionHandler: nil)
     }
 
+    /// Photos deleted in the app this session: the viewfinder thumbnail drops a deleted last shot.
+    @Published private(set) var deletedIDs = Set<String>()
+
     /// The app's own Recently Deleted (Shai, 2026-12-16): the last 10 photos deleted here.
     let trash = TrashStore()
     /// The app's own files for a photo (its edit…), kept with it in Recently Deleted.
@@ -168,6 +171,7 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
             }, completionHandler: { ok, _ in
                 Task { @MainActor in
                     if !ok { self.trash.discard(kept) }
+                    if ok { self.deletedIDs.formUnion(assets.map(\.localIdentifier)) }
                     done?(ok)
                 }
             })

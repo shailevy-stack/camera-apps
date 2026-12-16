@@ -905,6 +905,11 @@ private struct BottomBar: View {
                     guard let first = old.first, !new.contains(first) else { return }
                     camera.clearThumbnail()
                 }
+                // The last shot itself was deleted in the app (it needn't be the library's newest photo,
+                // e.g. with All Photos or Favorites showing).
+                .onChange(of: gallery.deletedIDs) { _, ids in
+                    if let id = camera.lastShotID, ids.contains(id) { camera.clearThumbnail() }
+                }
                 Spacer(minLength: 6)
                 FlashButton()
                 Spacer(minLength: 6)
