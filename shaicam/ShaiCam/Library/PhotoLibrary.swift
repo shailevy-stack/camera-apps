@@ -227,6 +227,18 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     }
 
     /// ISO, shutter, lens and size from the photo's EXIF.
+    /// What the photo weighs on the phone: its picture, DNG and an edit's rendered copy. (PhotoKit's
+    /// `fileSize` per resource; works today though Apple doesn't document it.)
+    nonisolated static func weightText(_ asset: PHAsset) -> String {
+        let kept: Set<PHAssetResourceType> = [.photo, .alternatePhoto, .fullSizePhoto]
+        let bytes = PHAssetResource.assetResources(for: asset)
+            .filter { kept.contains($0.type) }
+            .reduce(Int64(0)) { $0 + (($1.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0) }
+        guard bytes > 0 else { return "" }
+        let mb = Double(bytes) / 1_000_000
+        return mb < 10 ? String(format: "%.1f MB", mb) : String(format: "%.0f MB", mb)
+    }
+
     func loadInfo(for asset: PHAsset, completion: @escaping (PhotoInfo) -> Void) {
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = true
@@ -235,6 +247,7 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
             var info = PhotoInfo()
             let mp = Double(asset.pixelWidth * asset.pixelHeight) / 1_000_000
             info.size = String(format: "%.0f MP", mp)
+            info.weight = Self.weightText(asset)
             if let data,
                let source = CGImageSourceCreateWithData(data as CFData, nil),
                let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],

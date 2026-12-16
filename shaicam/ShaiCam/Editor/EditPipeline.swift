@@ -315,6 +315,8 @@ enum EditPipeline {
             f.ev = Float(r.exposure)
             if let out = f.outputImage { image = out }
         }
+        // Sharpening before MIST (Shai, 2026-12-16): the mist's glow stays soft, as a real filter's would.
+        image = sharpen(image, r)
         if r.mistAmount > 0 { image = mist(image, r) }
         let p = peak.map { $0 * Float(pow(2, r.exposure)) } ?? RawDeveloper.measurePeak(image)
         image = RawDeveloper.rollOffHighlights(image, peak: p)
@@ -351,12 +353,13 @@ enum EditPipeline {
         return finishing(image, r)
     }
 
-    /// Everything after the profile: vibrance / saturation, curves, split toning.
+    /// Everything after the profile: vibrance / saturation, curves, split toning. (Sharpening now runs
+    /// earlier, before MIST.)
     static func finishing(_ input: CIImage, _ r: EditRecipe) -> CIImage {
-        sharpen(toned(color(input, r), r), r)
+        toned(color(input, r), r)
     }
 
-    /// Output sharpening on luminance only (no colour fringes). The radius scales with the image,
+    /// Sharpening on luminance only (no colour fringes), before MIST. The radius scales with the image,
     /// so the screen preview and the full-size export look alike.
     static func sharpen(_ input: CIImage, _ r: EditRecipe) -> CIImage {
         if r.sharpness < 0 { return soften(input, amount: min(1, -r.sharpness / 0.25)) }

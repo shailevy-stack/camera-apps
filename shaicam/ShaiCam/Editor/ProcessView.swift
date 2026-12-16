@@ -36,7 +36,7 @@ struct ProcessView: View {
 
     enum Panel: String, CaseIterable, Identifiable {
         case profile = "PROFILE", light = "LIGHT", color = "COLOR", curve = "CURVE", split = "SPLIT TONE",
-             effects = "MIST", texture = "TEXTURE", crop = "CROP", vignette = "VIGNETTE", presets = "PRESETS"
+             texture = "TEXTURE", effects = "MIST", crop = "CROP", vignette = "VIGNETTE", presets = "PRESETS"
         var id: String { rawValue }
     }
 

@@ -476,6 +476,8 @@ struct AssetPager: View {
                 infoCell("LENS", exif.lens)
                 Spacer()
                 infoCell("SIZE", exif.size)
+                Spacer()
+                infoCell("FILE", exif.weight)     // MB on the phone (Shai, 2026-12-16)
             }
             .padding(.horizontal, 18)
             .padding(.top, 18)
@@ -629,6 +631,8 @@ struct PhotoInfo {
     var shutter = ""
     var lens = ""
     var size = ""
+    /// The photo's weight: picture plus DNG (and an edit's rendered copy), e.g. "24.3 MB".
+    var weight = ""
 }
 
 private struct ZoomableAssetView: View {
