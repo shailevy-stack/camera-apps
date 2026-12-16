@@ -887,6 +887,7 @@ private struct BottomBar: View {
                             Image(uiImage: thumb).resizable().scaledToFill()
                         } else if let first = gallery.assets.first {
                             AssetThumbnail(asset: first, showBadges: false)
+                                .id(first.localIdentifier)
                         } else {
                             Theme.surface
                         }

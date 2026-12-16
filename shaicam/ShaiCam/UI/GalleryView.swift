@@ -390,6 +390,8 @@ struct AssetThumbnail: View {
                 if showBadges { hasRaw = gallery.hasRaw(asset) }
             }
             .onChange(of: edits.revision) { load() }
+            // Another photo in the same place (the viewfinder thumbnail after a delete): load it.
+            .onChange(of: asset.localIdentifier) { load() }
             .onDisappear {
                 if let requestID { gallery.cancel(requestID) }
             }
