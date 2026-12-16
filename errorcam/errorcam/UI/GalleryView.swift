@@ -95,7 +95,6 @@ struct GalleryView: View {
                         .foregroundStyle(Theme.secondary)
                         .padding(.top, 80)
                 }
-                if !selecting { RecentlyDeletedRow(trash: gallery.trash) { showTrash = true } }
             }
 
             if selecting { actionBar }
@@ -187,6 +186,8 @@ struct GalleryView: View {
                     $0.rawValue
                 }
                 Spacer()
+                // Recently deleted, from the top bar (Shai, 2026-12-16).
+                TrashButton(trash: gallery.trash) { showTrash = true }
                 Button { gallery.favoritesOnly.toggle() } label: {
                     Image(systemName: gallery.favoritesOnly ? "heart.fill" : "heart")
                         .font(.system(size: 17, weight: .light))
@@ -662,26 +663,28 @@ private struct ZoomableAssetView: View {
 
 // MARK: - Recently deleted (Shai, 2026-12-16)
 
-private struct RecentlyDeletedRow: View {
+private struct TrashButton: View {
     @ObservedObject var trash: TrashStore
     let open: () -> Void
 
     var body: some View {
-        if !trash.items.isEmpty {
-            Button(action: open) {
-                HStack {
-                    Text("[RECENTLY DELETED \(trash.items.count)]")
-                        .font(Mono.font(11, bold: true)).foregroundStyle(Theme.muted)
-                    Spacer()
+        Button(action: open) {
+            Image(systemName: "trash")
+                .font(.system(size: 16, weight: .light))
+                .foregroundStyle(trash.items.isEmpty ? Theme.secondary : Theme.text)
+                .frame(width: 44, height: 44)
+                .overlay(alignment: .topTrailing) {
+                    if !trash.items.isEmpty {
+                        Text("\(trash.items.count)")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Theme.bg)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Theme.text, in: Capsule())
+                            .padding(.top, 6).padding(.trailing, 4)
+                    }
                 }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 48)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 12)
-            .padding(.bottom, 24)
         }
+        .accessibilityLabel("Recently deleted, \(trash.items.count)")
     }
 }
 

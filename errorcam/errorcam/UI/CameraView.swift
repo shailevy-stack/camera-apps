@@ -578,8 +578,9 @@ private struct BottomBar: View {
                 }
                 .accessibilityLabel("Open gallery")
                 // The photo behind the thumbnail was deleted: show the newest one left (or none).
-                .onChange(of: gallery.assets.first?.localIdentifier) { old, _ in
-                    guard let old, PHAsset.fetchAssets(withLocalIdentifiers: [old], options: nil).count == 0 else { return }
+                // (Not by asking Photos for the old id: a just-deleted photo can still be found there.)
+                .onChange(of: gallery.assets.map(\.localIdentifier)) { old, new in
+                    guard let first = old.first, !new.contains(first) else { return }
                     camera.clearThumbnail()
                 }
                 Spacer(minLength: 2)
