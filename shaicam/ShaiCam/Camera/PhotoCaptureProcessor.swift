@@ -15,6 +15,8 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     private let rawSaved: ((String, RawDeveloper.Output?) -> Void)?
     /// Any save, RAW or not: the new photo's id.
     private let shotSaved: ((String) -> Void)?
+    /// The DNG was written mirrored (a selfie).
+    private var dngMirrored = false
     /// Calibration shots: Apple's processed photo of the same frame, and the RAW develop (before the
     /// look), for the RAW match of cameras without RAW (InputProfile).
     private let learnBridge: ((Data, CIImage) -> Void)?
@@ -61,7 +63,15 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         if let error { captureError = error; return }
         if !flashLogged { flashLogged = true; FlashLog.shot(photo) }
         if photo.isRawPhoto {
-            dng = photo.fileDataRepresentation()
+            // Selfies (Shai, 2026-12-16): the DNG itself is saved mirrored, as the live view and the
+            // picture show it, so PROCESS and other apps see the same selfie. Its develop then needs no
+            // mirror of its own.
+            if options.mirror, let mirroredDNG = photo.fileDataRepresentation(with: MirroredRAW()) {
+                dng = mirroredDNG
+                dngMirrored = true
+            } else {
+                dng = photo.fileDataRepresentation()
+            }
             rawMetadata = photo.metadata
         } else {
             processed = photo.fileDataRepresentation()
@@ -73,7 +83,10 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         if let e = error ?? captureError { completion(.failure(e)); return }
         guard dng != nil || processed != nil else { completion(.failure(CamError.noRawData)); return }
 
-        let saveMode = saveMode, options = options
+        let saveMode = saveMode
+        var options = options
+        if dngMirrored { options.mirror = false }   // the DNG is already mirrored (Apple-look path keeps it… below)
+        let processedOptions = self.options
         let dng = dng, rawMetadata = rawMetadata, processed = processed, processedMetadata = processedMetadata
         let developed = developed, completion = completion, calibrate = calibrate, rawSaved = rawSaved
         let shotSaved = shotSaved
@@ -84,7 +97,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
             if saveMode == .rawOnly, let dng {
                 result = RawDeveloper.develop(dng: dng, metadata: rawMetadata, options: options, thumbnailOnly: true)
             } else if options.look == .apple || dng == nil, let processed {   // Apple look, or no RAW
-                result = RawDeveloper.developProcessed(processed, metadata: processedMetadata, options: options)
+                result = RawDeveloper.developProcessed(processed, metadata: processedMetadata, options: processedOptions)
             } else if let dng {
                 result = RawDeveloper.develop(dng: dng, metadata: rawMetadata, options: options, thumbnailOnly: false)
             } else {
@@ -127,5 +140,24 @@ enum FlashLog {
         let flashTag = (exif[kCGImagePropertyExifFlash as String] as? NSNumber)?.intValue ?? -1
         let line = "flash fired · shot: ISO \(iso) \(shutter) s · EXIF flash \(flashTag)"
         DispatchQueue.global(qos: .utility).async { MatchDebug.log(line) }
+    }
+}
+
+
+/// Writes a selfie's DNG mirrored left ⇄ right (Shai, 2026-12-16): only the orientation tag changes, so
+/// the sensor data stays as shot and every app shows it as the live view did.
+final class MirroredRAW: NSObject, AVCapturePhotoFileDataRepresentationCustomizer {
+    func replacementMetadata(for photo: AVCapturePhoto) -> [String: Any]? {
+        var meta = photo.metadata
+        let key = kCGImagePropertyOrientation as String
+        let o = (meta[key] as? NSNumber)?.uint32Value ?? 1
+        // The same turn, plus a left ⇄ right flip of the picture as shown.
+        let flipped: [UInt32: UInt32] = [1: 2, 2: 1, 3: 4, 4: 3, 5: 6, 6: 5, 7: 8, 8: 7]
+        meta[key] = NSNumber(value: flipped[o] ?? 2)
+        if var tiff = meta[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+            tiff[kCGImagePropertyTIFFOrientation as String] = meta[key]
+            meta[kCGImagePropertyTIFFDictionary as String] = tiff
+        }
+        return meta
     }
 }
