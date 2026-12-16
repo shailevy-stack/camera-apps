@@ -162,6 +162,9 @@ final class ErrorCamera: NSObject, ObservableObject {
     /// LOOK SIM: on, and the ISO whose grit to show (the next shot's effective ISO; LIVE ND averages it down).
     private var simOn = UserDefaults.standard.object(forKey: "finderSim") as? Bool ?? true
     private var simISO: Double = 100
+    /// …and the push (digital gain) on top of the sensor's ISO: it amplifies the read noise and the steps.
+    private var simPush: Double = 0
+    private var simSensorISO: Double = 100
     private var previewCrop: CGFloat = 1
     private var lookApplier: LUTApplier?
     private var frameCount = 0
@@ -470,7 +473,8 @@ final class ErrorCamera: NSObject, ObservableObject {
         let off = Double(device?.exposureTargetOffset ?? 0)
         let averaged = capture.stacked && c.longMode == .liveND ? Double(capture.frames) : 1
         let simISO = capture.effectiveISO / averaged
-        videoQueue.async { self.simISO = simISO }
+        let simPush = capture.push, simSensorISO = capture.iso
+        videoQueue.async { self.simISO = simISO; self.simPush = simPush; self.simSensorISO = simSensorISO }
         DispatchQueue.main.async {
             if self.plan != capture { self.plan = capture }
             self.sceneK = pow(2, lk)
@@ -992,7 +996,9 @@ extension ErrorCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
             if let out = f.outputImage { image = out }
         }
         if collector == nil, frameCount % 8 == 0 { viewfinderMean = ErrorDeveloper.meanLuma(image) }
-        if simOn { image = ErrorDeveloper.simulatedGrit(image, iso: simISO, seed: frameCount) }
+        if simOn {
+            image = ErrorDeveloper.simulatedGrit(image, iso: simISO, push: simPush, sensorISO: simSensorISO, seed: frameCount)
+        }
         if let look = lookApplier { image = look.apply(image) }
         renderer.push(image)
 
