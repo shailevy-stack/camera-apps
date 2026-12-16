@@ -412,6 +412,8 @@ private struct ControlCells: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                // Double-tap a cell: back to its default — PUSH zero, SHUTTER · ISO AUTO, EXP.COMP ±0.
+                .simultaneousGesture(TapGesture(count: 2).onEnded { camera.reset(c) })
                 if c != Control.allCases.last {
                     Rectangle().fill(Theme.hairline).frame(width: 1)
                 }
@@ -496,7 +498,7 @@ private struct Dial: View {
 
     private var resetTitle: String {
         switch control {
-        case .depth: "P0"
+        case .depth: "ZERO"      // was P0 (Shai, 2026-12-16)
         case .shutter: "AUTO"
         case .ev: "±0"
         }
@@ -727,14 +729,15 @@ private struct LensRow: View {
             ForEach(camera.lenses) { lens in
                 let on = lens.id == camera.currentLensID
                 Button { camera.selectLens(lens.id) } label: {
-                    Text(on ? "[\(lens.focal)]" : " \(lens.focal) ")
+                    let name = lens.macro ? "MAC" : "\(lens.focal)"
+                    Text(on ? "[\(name)]" : " \(name) ")
                         .font(Mono.font(13, bold: on))
                         .foregroundStyle(on ? Theme.text : Theme.muted)
                         .frame(minWidth: 50, minHeight: 36)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(lens.focal) millimetre")
+                .accessibilityLabel(lens.macro ? "Macro" : "\(lens.focal) millimetre")
             }
         }
         .padding(.horizontal, 4)

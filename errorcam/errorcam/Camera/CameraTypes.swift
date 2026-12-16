@@ -74,6 +74,8 @@ struct Lens: Identifiable, Equatable {
     let deviceID: String
     let zoom: CGFloat
     let focal: Int          // 35 mm equivalent
+    /// MACRO (Shai, 2026-12-16, like Apparat): the ultra-wide cropped to the 24 mm view, focus held close.
+    var macro = false
 }
 
 /// How the frames of a multiple exposure are combined, in linear light before the look

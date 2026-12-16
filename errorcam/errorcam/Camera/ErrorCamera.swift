@@ -276,11 +276,18 @@ final class ErrorCamera: NSObject, ObservableObject {
             default: focal = Int((24 * rel / 5).rounded() * 5)
             }
             lensList.append(Lens(id: "\(d.uniqueID)@1", deviceID: d.uniqueID, zoom: 1, focal: focal))
+            // MACRO, like Apparat and Apple's Camera: the ultra-wide (where it focuses close) cropped to the
+            // main camera's view, about 1.85×.
+            if d.deviceType == .builtInUltraWideCamera, d.isFocusModeSupported(.continuousAutoFocus),
+               d.minimumFocusDistance > 0, d.minimumFocusDistance < 60, rel > 0 {
+                let crop = min(1 / rel, d.activeFormat.videoMaxZoomFactor)
+                lensList.append(Lens(id: "\(d.uniqueID)@macro", deviceID: d.uniqueID, zoom: crop, focal: 24, macro: true))
+            }
             if d.deviceType == .builtInWideAngleCamera || d.deviceType == .builtInTelephotoCamera, Self.has48MP(d) {
                 lensList.append(Lens(id: "\(d.uniqueID)@2", deviceID: d.uniqueID, zoom: 2, focal: focal * 2))
             }
         }
-        lensList.sort { $0.focal < $1.focal }
+        lensList.sort { ($0.macro ? 0 : $0.focal) < ($1.macro ? 0 : $1.focal) }   // MACRO first
         lensTable = Dictionary(uniqueKeysWithValues: lensList.map { ($0.id, $0) })
         let startID = "\(wide.uniqueID)@1"
         DispatchQueue.main.async {
@@ -369,6 +376,11 @@ final class ErrorCamera: NSObject, ObservableObject {
         sessionQueue.async { [self] in
             guard let lens = lensTable[id], let d = devices[lens.deviceID] else { return }
             switchTo(d, zoom: lens.zoom)
+            // MACRO holds autofocus to close range; any other lens lets it go.
+            if d.isAutoFocusRangeRestrictionSupported, (try? d.lockForConfiguration()) != nil {
+                d.autoFocusRangeRestriction = lens.macro ? .near : .none
+                d.unlockForConfiguration()
+            }
         }
     }
 
@@ -402,7 +414,7 @@ final class ErrorCamera: NSObject, ObservableObject {
         currentZoom = zoom
         videoQueue.async { self.previewCrop = zoom }
         // AUTO's handheld shutter follows the focal length (crop included).
-        let focal = d.position == .front ? 24.0 : (lensTable.values.first { $0.deviceID == d.uniqueID && $0.zoom == zoom }
+        let focal = d.position == .front ? 24.0 : (lensTable.values.first { $0.deviceID == d.uniqueID && abs($0.zoom - zoom) < 0.001 }
             .map { Double($0.focal) } ?? 24)
         sensor.handheld = min(1.0 / 30, 1 / (2 * focal))
         applyPlans()
