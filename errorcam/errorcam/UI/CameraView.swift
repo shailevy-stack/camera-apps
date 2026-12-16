@@ -1,4 +1,5 @@
 import SwiftUI
+import Photos
 import AVKit
 
 struct CameraView: View {
@@ -283,6 +284,19 @@ private struct Telemetry: View {
                 .buttonStyle(.plain)
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            // Viewfinder (Shai, 2026-12-16): LOOK SIM approximates the result (the push's grit on the live
+            // video); LIVE is the plain live video. Tap to switch.
+            Button { camera.finderSim.toggle() } label: {
+                Text(camera.finderSim ? "[LOOK SIM]" : "[LIVE]")
+                    .font(Mono.font(11, bold: true))
+                    .foregroundStyle(camera.finderSim ? Theme.text : Theme.secondary)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(camera.finderSim ? "Viewfinder: look simulation" : "Viewfinder: live")
+        }
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
     }
@@ -533,6 +547,11 @@ private struct BottomBar: View {
                     .overlay(Rectangle().stroke(Theme.border, lineWidth: 1))
                 }
                 .accessibilityLabel("Open gallery")
+                // The photo behind the thumbnail was deleted: show the newest one left (or none).
+                .onChange(of: gallery.assets.first?.localIdentifier) { old, _ in
+                    guard let old, PHAsset.fetchAssets(withLocalIdentifiers: [old], options: nil).count == 0 else { return }
+                    camera.clearThumbnail()
+                }
                 Spacer(minLength: 2)
                 FlashButton()
                 Spacer(minLength: 2)
@@ -619,8 +638,21 @@ private struct MultiPanel: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 0) {
                 CapsLabel(text: "MULTI", color: Theme.accent).frame(width: 58, alignment: .leading)
-                // ×2…×5 only; OFF sits in the panel's lower right corner, under [X] (Shai, 2026-12-11).
+                // ×2…×5, then OFF, then [X] (Shai, 2026-12-16; OFF was in the lower right corner).
                 BoxedSegments(options: Array(2...5), selection: $camera.multiCount) { "×\($0)" }
+                let off = camera.multiCount == 1
+                Button {
+                    camera.multiCount = 1
+                    close()                                     // OFF also closes the panel
+                } label: {
+                    Text(off ? "[OFF]" : " OFF ")
+                        .font(Mono.font(12, bold: off))
+                        .foregroundStyle(off ? Theme.text : Theme.secondary)
+                        .lineLimit(1)
+                        .frame(minWidth: 40, minHeight: 36).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Multiple exposure off")
                 Spacer(minLength: 0)
                 Button(action: close) {
                     Text("[X]").font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
@@ -638,27 +670,11 @@ private struct MultiPanel: View {
             .opacity(camera.multiCount > 1 ? 1 : 0.35)
             .disabled(camera.multiCount == 1)
             HStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    CapsLabel(text: "BLEND").frame(width: 58, alignment: .leading)
-                    BoxedSegments(options: MultiBlend.allCases, selection: $camera.multiBlend) { $0.rawValue }
-                }
-                .opacity(camera.multiCount > 1 ? 1 : 0.35)
-                .disabled(camera.multiCount == 1)
-                Spacer(minLength: 0)
-                let off = camera.multiCount == 1
-                Button {
-                    camera.multiCount = 1
-                    close()                                     // OFF also closes the panel
-                } label: {
-                    Text(off ? "[OFF]" : " OFF ")
-                        .font(Mono.font(12, bold: off))
-                        .foregroundStyle(off ? Theme.text : Theme.secondary)
-                        .lineLimit(1)
-                        .frame(minWidth: 40, minHeight: 36).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Multiple exposure off")
+                CapsLabel(text: "BLEND").frame(width: 58, alignment: .leading)
+                BoxedSegments(options: MultiBlend.allCases, selection: $camera.multiBlend) { $0.rawValue }
             }
+            .opacity(camera.multiCount > 1 ? 1 : 0.35)
+            .disabled(camera.multiCount == 1)
         }
         .padding(.leading, 14)
         .padding(.trailing, 4)

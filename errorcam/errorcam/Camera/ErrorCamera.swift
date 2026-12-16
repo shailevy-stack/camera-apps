@@ -30,6 +30,17 @@ final class ErrorCamera: NSObject, ObservableObject {
     /// Flash: ON / OFF only (never AUTO), remembered. Never on the selfie camera; LIVE ND (video frames)
     /// can't take it. Read at each press, so in MULTI FREE it can change from shot to shot.
     /// Off when the app comes back after 3+ minutes away, also when iOS closed it meanwhile.
+    /// Viewfinder (Shai, 2026-12-16): LOOK SIM (the default) shows an approximation of the result, the
+    /// push's grit simulated on the live video from the next shot's effective ISO; LIVE shows the plain
+    /// live video. Both carry the look. Remembered.
+    @Published var finderSim: Bool = UserDefaults.standard.object(forKey: "finderSim") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(finderSim, forKey: "finderSim")
+            let on = finderSim
+            videoQueue.async { self.simOn = on }
+        }
+    }
+
     @Published var flashOn: Bool = {
         let d = UserDefaults.standard
         guard d.bool(forKey: "flashOn") else { return false }
@@ -88,6 +99,9 @@ final class ErrorCamera: NSObject, ObservableObject {
     @Published private(set) var exposing = false
     @Published private(set) var processingCount = 0
     @Published private(set) var lastThumbnail: UIImage?
+    /// The library's newest photo was deleted (Shai, 2026-12-16): drop the thumbnail of the last shot, so the
+    /// viewfinder shows the newest photo still there.
+    func clearThumbnail() { lastThumbnail = nil }
     /// The developed photo, shown over the viewfinder for a moment after each shot.
     @Published var reviewImage: UIImage?
     @Published private(set) var shutterBlink = false
@@ -145,6 +159,9 @@ final class ErrorCamera: NSObject, ObservableObject {
     /// Average linear brightness of the viewfinder (correctly exposed, EXP.COMP included) — LIVE ND's target.
     private var viewfinderMean: Double = 0
     private var livePush: Double = 0
+    /// LOOK SIM: on, and the ISO whose grit to show (the next shot's effective ISO; LIVE ND averages it down).
+    private var simOn = UserDefaults.standard.object(forKey: "finderSim") as? Bool ?? true
+    private var simISO: Double = 100
     private var previewCrop: CGFloat = 1
     private var lookApplier: LUTApplier?
     private var frameCount = 0
@@ -451,6 +468,9 @@ final class ErrorCamera: NSObject, ObservableObject {
             capture = ExposurePlanner.liveND(k: k, depth: c.depth, shutter: t, limits: sensor, frameDuration: liveNDFrame)
         }
         let off = Double(device?.exposureTargetOffset ?? 0)
+        let averaged = capture.stacked && c.longMode == .liveND ? Double(capture.frames) : 1
+        let simISO = capture.effectiveISO / averaged
+        videoQueue.async { self.simISO = simISO }
         DispatchQueue.main.async {
             if self.plan != capture { self.plan = capture }
             self.sceneK = pow(2, lk)
@@ -972,6 +992,7 @@ extension ErrorCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
             if let out = f.outputImage { image = out }
         }
         if collector == nil, frameCount % 8 == 0 { viewfinderMean = ErrorDeveloper.meanLuma(image) }
+        if simOn { image = ErrorDeveloper.simulatedGrit(image, iso: simISO, seed: frameCount) }
         if let look = lookApplier { image = look.apply(image) }
         renderer.push(image)
 

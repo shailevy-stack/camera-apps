@@ -80,6 +80,39 @@ enum ErrorDeveloper {
         }
         """)
 
+    // MARK: LOOK SIM (Shai, 2026-12-16)
+
+    /// The grit a shot at `iso` (effective, push included) would carry, simulated on a viewfinder frame in
+    /// linear light: shot noise that grows with the square root of the signal and of the ISO, as luminance
+    /// grain at full resolution plus colour confetti at half resolution (the develop keeps colour noise).
+    /// Scaled for the viewfinder's size; an approximation, not the sensor's own noise.
+    static func simulatedGrit(_ image: CIImage, iso: Double, seed: Int) -> CIImage {
+        guard iso > 0, let k = gritKernel else { return image }
+        let strength = Float(0.0021 * (max(iso, 25) / 100).squareRoot())
+        let s = Float(seed % 997) * 0.618
+        return k.apply(extent: image.extent, arguments: [image, strength, s]) ?? image
+    }
+
+    private static let gritKernel = CIColorKernel(source: """
+        float h21(vec2 p) {
+            p = fract(p * vec2(123.34, 456.21));
+            p += dot(p, p + 45.32);
+            return fract(p.x * p.y);
+        }
+        float gauss(vec2 p) { return h21(p) + h21(p + 17.17) + h21(p + 41.71) - 1.5; }
+        kernel vec4 errGrit(__sample px, float strength, float seed) {
+            vec2 d = destCoord() + vec2(seed * 13.0, seed * 7.0);
+            vec3 c = max(px.rgb, vec3(0.0));
+            float L = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            float sigma = strength * sqrt(max(L, 0.002));
+            float luma = gauss(d) * 1.2;
+            vec2 q = floor(d * 0.5);
+            vec3 chroma = vec3(gauss(q + 3.1), gauss(q + 9.7), gauss(q + 27.3)) * 0.9;
+            vec3 n = (vec3(luma) * 0.7 + chroma) * sigma;
+            return vec4(max(c + n, vec3(0.0)), px.a);
+        }
+        """)
+
     /// Average linear luma of an image (one small GPU readback).
     static func meanLuma(_ image: CIImage) -> Double {
         let e = image.extent

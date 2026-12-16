@@ -54,7 +54,7 @@ enum PhotoSaver {
         return current ?? old
     }
 
-    private static func findOrCreateAlbum() async throws -> PHAssetCollection? {
+    static func findOrCreateAlbum() async throws -> PHAssetCollection? {
         if let album = existingAlbum() {
             if album.localizedTitle == oldAlbumTitle {
                 try? await PHPhotoLibrary.shared().performChanges {
@@ -141,15 +141,31 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     /// Photos shows its own confirmation dialog. What errorcam kept for those photos goes too.
     func delete(_ assets: [PHAsset], done: ((Bool) -> Void)? = nil) {
         let ids = assets.map { $0.localIdentifier }
-        PHPhotoLibrary.shared().performChanges({
-            PHAssetChangeRequest.deleteAssets(assets as NSArray)
-        }, completionHandler: { ok, _ in
-            if ok { ids.forEach { MasterStore.remove(assetID: $0) } }
-            Task { @MainActor in
-                self.refreshKeptSize()
-                done?(ok)
-            }
-        })
+        // A copy goes to KORN's Recently Deleted first (Shai, 2026-12-16); a cancelled delete drops it again.
+        Task { @MainActor in
+            let kept = await trash.keep(assets, extras: { _ in [:] })
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.deleteAssets(assets as NSArray)
+            }, completionHandler: { ok, _ in
+                if ok { ids.forEach { MasterStore.remove(assetID: $0) } }
+                Task { @MainActor in
+                    if !ok { self.trash.discard(kept) }
+                    self.refreshKeptSize()
+                    done?(ok)
+                }
+            })
+        }
+    }
+
+    /// KORN's own Recently Deleted (Shai, 2026-12-16): the last 10 photos deleted here.
+    let trash = TrashStore()
+
+    /// Back into Photos and KORN's album, with its edit.
+    func restore(_ item: TrashStore.Item) async -> Bool {
+        let album = try? await PhotoSaver.findOrCreateAlbum()
+        let ok = (try? await trash.restore(item, album: album, restoreExtras: { _, _ in })) != nil
+        reload()
+        return ok
     }
 
     // MARK: Kept RAW (masters)

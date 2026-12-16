@@ -28,6 +28,7 @@ struct GalleryView: View {
     /// Photos waiting for the RAW-or-JPG answer.
     @State private var shareAsk: [PHAsset] = []
     @State private var askingShare = false
+    @State private var showTrash = false
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -94,6 +95,7 @@ struct GalleryView: View {
                         .foregroundStyle(Theme.secondary)
                         .padding(.top, 80)
                 }
+                if !selecting { RecentlyDeletedRow(trash: gallery.trash) { showTrash = true } }
             }
 
             if selecting { actionBar }
@@ -132,6 +134,9 @@ struct GalleryView: View {
         .sheet(item: $share) { items in
             ShareSheet(items: items.urls)
                 .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showTrash) {
+            RecentlyDeletedView(trash: gallery.trash).environmentObject(gallery)
         }
         .confirmationDialog("SHARE AS", isPresented: $askingShare, titleVisibility: .visible) {
             Button("JPG") { prepareShare(shareAsk, raw: false) }
@@ -652,4 +657,117 @@ private struct ZoomableAssetView: View {
                              contentMode: .aspectFit) { image = $0 }
     }
 
+}
+
+
+// MARK: - Recently deleted (Shai, 2026-12-16)
+
+private struct RecentlyDeletedRow: View {
+    @ObservedObject var trash: TrashStore
+    let open: () -> Void
+
+    var body: some View {
+        if !trash.items.isEmpty {
+            Button(action: open) {
+                HStack {
+                    Text("[RECENTLY DELETED \(trash.items.count)]")
+                        .font(Mono.font(11, bold: true)).foregroundStyle(Theme.muted)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
+        }
+    }
+}
+
+/// The last 10 photos deleted in KORN: [RESTORE] to Photos, or [DELETE] KORN's copy for good.
+struct RecentlyDeletedView: View {
+    @ObservedObject var trash: TrashStore
+    @EnvironmentObject private var gallery: GalleryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var picked: TrashStore.Item?
+    @State private var askAll = false
+    @State private var busy = false
+    @State private var message: String?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                CapsLabel(text: "RECENTLY DELETED", color: Theme.text)
+                Spacer()
+                Button("[DONE]") { dismiss() }
+                    .font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 52)
+            Text("THE LAST \(TrashStore.limit) PHOTOS DELETED IN KORN. RESTORE PUTS ONE BACK IN PHOTOS AND THE KORN ALBUM. PHOTOS ALSO KEEPS DELETED PHOTOS IN ITS OWN RECENTLY DELETED.")
+                .font(Mono.font(10)).foregroundStyle(Theme.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16).padding(.bottom, 10)
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 2) {
+                    ForEach(trash.items) { item in
+                        ZStack {
+                            Theme.surface
+                            if let img = trash.thumbnail(item) {
+                                Image(uiImage: img).resizable().scaledToFill()
+                            }
+                        }
+                        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                        .clipped()
+                        .contentShape(Rectangle())
+                        .onTapGesture { picked = item }
+                    }
+                }
+                if trash.items.isEmpty {
+                    Text("EMPTY").font(Mono.font(13)).foregroundStyle(Theme.secondary).padding(.top, 80)
+                }
+            }
+            if !trash.items.isEmpty {
+                Button("[DELETE ALL FOR GOOD]") { askAll = true }
+                    .font(Mono.font(12, bold: true)).foregroundStyle(Theme.accent)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+            }
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .disabled(busy)
+        .overlay { if busy { ProgressView().tint(Theme.text) } }
+        .overlay(alignment: .top) {
+            if let m = message {
+                Text(m)
+                    .font(Mono.font(12, bold: true))
+                    .foregroundStyle(Theme.bg)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(m.hasPrefix("ERR") ? Theme.accent : Theme.text)
+                    .padding(.top, 60)
+                    .task(id: m) { try? await Task.sleep(for: .seconds(2.5)); message = nil }
+            }
+        }
+        .confirmationDialog("DELETED PHOTO", isPresented: Binding(get: { picked != nil }, set: { if !$0 { picked = nil } }),
+                            titleVisibility: .hidden, presenting: picked) { item in
+            Button("RESTORE") {
+                busy = true
+                Task {
+                    let ok = await gallery.restore(item)
+                    busy = false
+                    message = ok ? "RESTORED" : "ERR could not restore"
+                }
+            }
+            Button("DELETE FOR GOOD", role: .destructive) { trash.deleteForever(item) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("DELETE ALL \(trash.items.count) FOR GOOD?", isPresented: $askAll, titleVisibility: .visible) {
+            Button("DELETE ALL", role: .destructive) { trash.deleteAllForever() }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
 }
