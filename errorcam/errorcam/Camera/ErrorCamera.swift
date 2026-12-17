@@ -57,7 +57,24 @@ final class ErrorCamera: NSObject, ObservableObject {
         let v = UserDefaults.standard.double(forKey: "multiPace")
         return ErrorCamera.multiIntervals.contains(v) ? v : 0.5
     }() {
-        didSet { UserDefaults.standard.set(multiInterval, forKey: "multiPace") }
+        didSet {
+            UserDefaults.standard.set(multiInterval, forKey: "multiPace")
+            if multiInterval != Self.freeInterval { UserDefaults.standard.set(multiInterval, forKey: "multiTimedPace") }
+        }
+    }
+    static let timedIntervals: [Double] = [0.2, 0.5, 1.0]
+    /// The panel's FREE chip (Shai, 2026-12-17): MULTI on, FREE, no count.
+    func chooseFree() {
+        if multiCount < 2 { multiCount = 2 }                // only arms MULTI; FREE has no count
+        multiInterval = Self.freeInterval
+    }
+    /// A ×N chip: a timed multiple of N; from FREE, back to the last timed interval.
+    func chooseCount(_ n: Int) {
+        multiCount = n
+        if multiIsFree {
+            let v = UserDefaults.standard.double(forKey: "multiTimedPace")
+            multiInterval = Self.timedIntervals.contains(v) ? v : 0.5
+        }
     }
     static let freeInterval: Double = -1
     static let multiIntervals: [Double] = [0.2, 0.5, 1.0, freeInterval]

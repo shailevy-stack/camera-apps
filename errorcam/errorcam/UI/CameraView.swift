@@ -688,11 +688,23 @@ private struct MultiPanel: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 0) {
                 CapsLabel(text: "MULTI", color: Theme.accent).frame(width: 58, alignment: .leading)
-                // ×2…×5, then OFF, then [X] (Shai, 2026-12-16; OFF was in the lower right corner).
-                // FREE has no count (up to 50, ends with [DONE]): the count chips step back.
-                BoxedSegments(options: Array(2...5), selection: $camera.multiCount) { "×\($0)" }
-                    .opacity(camera.multiCount > 1 && camera.multiIsFree ? 0.35 : 1)
+                // ×2…×5 (timed), then FREE and OFF at the right, before [X] (Shai, 2026-12-17:
+                // FREE chosen directly, OFF easier to find).
                 let off = camera.multiCount == 1
+                let free = !off && camera.multiIsFree
+                BoxedSegments(options: Array(2...5),
+                              selection: Binding(get: { off || free ? 0 : camera.multiCount },
+                                                 set: { camera.chooseCount($0) })) { "×\($0)" }
+                Spacer(minLength: 4)
+                Button { camera.chooseFree() } label: {
+                    Text(free ? "[FREE]" : " FREE ")
+                        .font(Mono.font(12, bold: free))
+                        .foregroundStyle(free ? Theme.text : Theme.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(minWidth: 44, minHeight: 36).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Free multiple exposure, up to 100")
                 Button {
                     camera.multiCount = 1
                     close()                                     // OFF also closes the panel
@@ -700,12 +712,12 @@ private struct MultiPanel: View {
                     Text(off ? "[OFF]" : " OFF ")
                         .font(Mono.font(12, bold: off))
                         .foregroundStyle(off ? Theme.text : Theme.secondary)
-                        .lineLimit(1)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                         .frame(minWidth: 40, minHeight: 36).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Multiple exposure off")
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Button(action: close) {
                     Text("[X]").font(Mono.font(12, bold: true)).foregroundStyle(Theme.text)
                         .frame(width: 40, height: 36).contentShape(Rectangle())
@@ -715,12 +727,12 @@ private struct MultiPanel: View {
             }
             HStack(spacing: 0) {
                 CapsLabel(text: "SEC").frame(width: 58, alignment: .leading)
-                BoxedSegments(options: ErrorCamera.multiIntervals, selection: $camera.multiInterval) {
-                    $0 == ErrorCamera.freeInterval ? "FREE" : String(format: "%.2g", $0)
+                BoxedSegments(options: ErrorCamera.timedIntervals, selection: $camera.multiInterval) {
+                    String(format: "%.2g", $0)
                 }
             }
-            .opacity(camera.multiCount > 1 ? 1 : 0.35)
-            .disabled(camera.multiCount == 1)
+            .opacity(camera.multiCount > 1 && !camera.multiIsFree ? 1 : 0.35)   // FREE: your own pace
+            .disabled(camera.multiCount == 1 || camera.multiIsFree)
             HStack(spacing: 0) {
                 CapsLabel(text: "BLEND").frame(width: 58, alignment: .leading)
                 BoxedSegments(options: MultiBlend.allCases, selection: $camera.multiBlend) { $0.rawValue }
