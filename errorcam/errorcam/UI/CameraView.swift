@@ -17,7 +17,6 @@ struct CameraView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var leftAt: Date?
     /// [X] on a FREE multiple exposure: keep what's taken or discard.
-    @State private var askStopFree = false
     /// Drag up / down on the viewfinder: exposure compensation, from where the drag began.
     @State private var evDragStart: Double?
     /// The first-launch guide (Shai, 2026-12-17): over the real screen; again after every update.
@@ -66,7 +65,7 @@ struct CameraView: View {
                     if camera.shutterBlink { Color.black }
                     if camera.freeCount > 0 {
                         FreeCounter(taken: camera.freeTaken, count: camera.freeCount,
-                                    done: { camera.stopFree(keep: true) }, stop: { askStopFree = true })
+                                    done: { camera.stopFree(keep: true) })
                             .frame(maxHeight: .infinity, alignment: .top)
                             .padding(.top, 52)
                     }
@@ -136,13 +135,6 @@ struct CameraView: View {
             }
         }
         .onChange(of: showGuide) { _, on in if on { showMulti = false } }
-        .confirmationDialog("STOP MULTI?", isPresented: $askStopFree, titleVisibility: .visible) {
-            let n = camera.freeTaken
-            Button(n == 1 ? "KEEP THE EXPOSURE TAKEN" : "KEEP THE \(n) EXPOSURES TAKEN") { camera.stopFree(keep: true) }
-            Button("DISCARD", role: .destructive) { camera.stopFree(keep: false) }
-            Button("CONTINUE", role: .cancel) {}
-        }
-        .onChange(of: camera.freeCount) { _, n in if n == 0 { askStopFree = false } }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
@@ -772,22 +764,31 @@ private struct LensRow: View {
     }
 }
 
-/// FREE multiple exposure: exposures taken (up to 50), [DONE] to merge and save, [X] to stop.
+/// FREE multiple exposure: a running count of the exposures taken, and [DONE] to merge and save
+/// (Shai, 2026-12-17: no keep / discard question). The last 10 count down: "9 LEFT" … "1 LEFT".
 private struct FreeCounter: View {
     let taken: Int
     let count: Int
     let done: () -> Void
-    let stop: () -> Void
 
     var body: some View {
+        let left = count - taken
         HStack(spacing: 0) {
-            Text("FREE \(taken)/\(count)")
+            Text("FREE \(taken)")
                 .font(Mono.font(14, bold: true))
                 .foregroundStyle(Theme.bg)
                 .lineLimit(1).fixedSize()
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(Theme.accent)
-            if taken < count {
+            if left < 10 && left > 0 {
+                Text("\(left) LEFT")
+                    .font(Mono.font(14, bold: true))
+                    .foregroundStyle(Theme.accent)
+                    .lineLimit(1).fixedSize()
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Color.black.opacity(0.7))
+            }
+            if left > 0 {
                 Button(action: done) {
                     Text("[DONE]").font(Mono.font(14, bold: true)).foregroundStyle(Theme.text)
                         .padding(.horizontal, 10).padding(.vertical, 5)
@@ -797,14 +798,6 @@ private struct FreeCounter: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Done, merge and save")
             }
-            Button(action: stop) {
-                Text("[X]").font(Mono.font(14, bold: true)).foregroundStyle(Theme.text)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Color.black.opacity(0.7))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Stop multiple exposure")
         }
     }
 }

@@ -63,7 +63,7 @@ final class ErrorCamera: NSObject, ObservableObject {
     static let multiIntervals: [Double] = [0.2, 0.5, 1.0, freeInterval]
     var multiIsFree: Bool { multiInterval == Self.freeInterval }
     /// FREE has no set count: shoot until [DONE], up to this many (Shai, 2026-12-17).
-    static let freeMax = 50
+    static let freeMax = 100
     /// FREE multiple exposure in progress: exposures taken so far (0 = no run) and how many it takes.
     @Published private(set) var freeTaken = 0
     @Published private(set) var freeCount = 0
