@@ -524,31 +524,37 @@ private struct TopBar: View {
             .accessibilityLabel(camera.isFront ? "Switch to back camera" : "Switch to selfie camera")
 
             Menu {
-                Button { showLUTManager = true } label: {
-                    Label("Look Manager…", systemImage: "square.stack.3d.up")
-                }
                 Button { showGuide = true } label: {
                     Label("How it works", systemImage: "questionmark.circle")
+                }
+                Button { showLUTManager = true } label: {
+                    Label("Look Manager…", systemImage: "square.stack.3d.up")
                 }
                 // A face anywhere in the frame drives focus and exposure; a tap still sets the spot.
                 Toggle("Face detection", isOn: $camera.faceDetection)
                 // Off: PROCESS on a HEIC/JPEG has the edit tools only (Shai, 2026-12-17).
-                Toggle("Look profiles for non-RAW photos", isOn: $nonRawLooks)
+                Toggle("Allow look profiles when processing non-RAW photos", isOn: $nonRawLooks)
                 // Every Share (library, photo, PROCESS) sends pictures in this format.
                 Picker("Share pictures as", selection: $shareFormat) {
                     Text("JPEG — opens everywhere").tag(EditPipeline.Format.jpeg.rawValue)
                     Text("HEIC — half the size, Apple").tag(EditPipeline.Format.heic.rawValue)
                 }
                 .pickerStyle(.menu)
-                Section("Preview match · learned from \(camera.matchShots) shots") {
-                    Button("Reset preview match", role: .destructive) { camera.resetMatch() }
-                }
-                Section("RAW match for cameras without RAW · \(camera.bridgeShots) shots") {
-                    Button("Export RAW match") {
-                        camera.exportBridge { urls in if !urls.isEmpty { exportItems = ShareItems(urls: urls) } }
+                // The matches learn by themselves; resetting and exporting is for development (Shai,
+                // 2026-12-17: tucked away).
+                Menu {
+                    Section("Preview match · learned from \(camera.matchShots) shots") {
+                        Button("Reset preview match", role: .destructive) { camera.resetMatch() }
                     }
-                    .disabled(camera.bridgeShots == 0)
-                    Button("Reset RAW match", role: .destructive) { camera.resetBridge() }
+                    Section("RAW match for cameras without RAW · \(camera.bridgeShots) shots") {
+                        Button("Export RAW match") {
+                            camera.exportBridge { urls in if !urls.isEmpty { exportItems = ShareItems(urls: urls) } }
+                        }
+                        .disabled(camera.bridgeShots == 0)
+                        Button("Reset RAW match", role: .destructive) { camera.resetBridge() }
+                    }
+                } label: {
+                    Label("Developer", systemImage: "wrench.and.screwdriver")
                 }
             } label: {
                 Image(systemName: "slider.horizontal.3")
