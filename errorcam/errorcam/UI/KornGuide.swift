@@ -15,7 +15,15 @@ enum KornGuide {
         next: "[NEXT]",
         start: "[START]",
         showMe: "[HOW IT WORKS]",
-        corner: 0)
+        corner: 0,
+        title: Mono.font(34, bold: true),
+        subtitleFont: Mono.font(11, bold: true),
+        headlineFont: Mono.font(19, bold: true),
+        body: Mono.font(14),
+        bodyLeading: 6,
+        note: Mono.font(12),
+        noteLeading: 4,
+        capsule: false)
 
     static let steps: [GuideStep] = [
         GuideStep(
@@ -41,9 +49,14 @@ enum KornGuide {
             fallback: ["telemetry"],
             place: .below),
         GuideStep(
-            section: "05 / THE CAMERA",
-            text: "**SNS · GAIN**: what the sensor really did, and how far it was pushed.\n\n**[RAW+JPG] / [JPG]**: what gets saved.\n\nTap to focus. Double-tap any control to reset it.\n\n**COL / B&W**: colour or black & white.",
-            targets: ["telemetry", "save", "colour"],
-            place: .middle),
+            section: "05 / TOP",
+            text: "**[RAW+JPG] / [JPG]**: what gets saved.",
+            targets: ["save"],
+            place: .below),
+        GuideStep(
+            section: "06 / BOTTOM",
+            text: "**COL / B&W**: colour or black & white.\n\nTap the live view to focus. Double-tap any control to reset it.",
+            targets: ["colour"],
+            place: .above),
     ]
 }

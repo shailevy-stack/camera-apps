@@ -17,7 +17,15 @@ enum ApparatGuide {
         next: "Next",
         start: "Start",
         showMe: "Show me",
-        corner: 10)
+        corner: 10,
+        title: .system(size: 40, weight: .light),
+        subtitleFont: .system(size: 11, weight: .medium),
+        headlineFont: .system(size: 22, weight: .regular),
+        body: .system(size: 16, weight: .regular),
+        bodyLeading: 6,
+        note: .system(size: 13, weight: .regular),
+        noteLeading: 4,
+        capsule: true)
 
     static let steps: [GuideStep] = [
         GuideStep(

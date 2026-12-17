@@ -75,6 +75,16 @@ struct GuideStyle {
     var start: String
     var showMe: String
     var corner: CGFloat
+    /// Card type scale (Shai, 2026-12-17: one rhythm, clear steps between levels).
+    var title: Font
+    var subtitleFont: Font
+    var headlineFont: Font
+    var body: Font
+    var bodyLeading: CGFloat
+    var note: Font
+    var noteLeading: CGFloat
+    /// Primary button as a capsule (Apparat) or a square block (KORN).
+    var capsule: Bool
 }
 
 // MARK: - The overlay
@@ -145,14 +155,31 @@ struct GuideOverlay: View {
             Text(style.skip)
                 .font(style.font(13, true))
                 .foregroundStyle(style.text)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 32)
+                .background(backing(style.panel))
+                .overlay(outline)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.trailing, 10)
         .opacity(step.isIntro ? 0 : 1)          // the intro has its own Skip
         .disabled(step.isIntro)
         .accessibilityLabel("Skip the guide")
+    }
+
+    /// Capsule (Apparat) or square block (KORN).
+    private func backing(_ color: Color) -> some View {
+        Group {
+            if style.capsule { Capsule().fill(color) } else { Rectangle().fill(color) }
+        }
+    }
+
+    private var outline: some View {
+        Group {
+            if style.capsule { Capsule().stroke(style.line, lineWidth: 1) } else { Rectangle().stroke(style.line, lineWidth: 1) }
+        }
     }
 
     private func placedCaption(holes: [CGRect], size: CGSize) -> some View {
@@ -195,9 +222,9 @@ struct GuideOverlay: View {
                     .foregroundStyle(style.accent)
             }
             Text(LocalizedStringKey(step.text))
-                .font(style.font(14, false))
+                .font(style.font(15, false))
                 .foregroundStyle(style.text)
-                .lineSpacing(3)
+                .lineSpacing(5)
                 .fixedSize(horizontal: false, vertical: true)
             footer
         }
@@ -227,55 +254,63 @@ struct GuideOverlay: View {
         .padding(.top, 4)
     }
 
+    /// Intro and loop cards: one text block with its buttons, low on the screen, on an 8 pt rhythm.
     private var card: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 0)
             if let title = step.title {
                 Text(title)
-                    .font(style.font(30, true))
+                    .font(style.title)
                     .foregroundStyle(style.text)
             }
             if let subtitle = step.subtitle {
                 Text(subtitle)
-                    .font(style.font(11, true))
+                    .font(style.subtitleFont)
                     .tracking(1.6)
                     .foregroundStyle(style.secondary)
+                    .padding(.top, 6)
             }
             if !step.section.isEmpty {
                 Text(step.section)
-                    .font(style.font(10, true))
+                    .font(style.font(11, true))
                     .tracking(1.2)
                     .foregroundStyle(style.accent)
             }
             if let headline = step.headline {
                 Text(headline)
-                    .font(style.font(20, false))
+                    .font(style.headlineFont)
                     .foregroundStyle(style.text)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 10)
             }
-            if !step.loop.isEmpty { loopRow }
+            if !step.loop.isEmpty {
+                loopRow.padding(.top, 16)
+            }
             Text(LocalizedStringKey(step.text))
-                .font(style.font(15, false))
-                .foregroundStyle(style.text.opacity(0.88))
-                .lineSpacing(4)
+                .font(style.body)
+                .foregroundStyle(style.text.opacity(0.86))
+                .lineSpacing(style.bodyLeading)
                 .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 18)
             if let note = step.note {
+                Rectangle().fill(style.line).frame(width: 32, height: 1)
+                    .padding(.top, 24)
                 Text(note)
-                    .font(style.font(12, false))
+                    .font(style.note)
                     .foregroundStyle(style.secondary)
+                    .lineSpacing(style.noteLeading)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
             }
-            Spacer(minLength: 0)
-            if step.isIntro {
-                introButtons
-            } else {
-                footer
+            Group {
+                if step.isIntro { introButtons } else { footer }
             }
+            .padding(.top, 36)
         }
+        .frame(maxWidth: 380, alignment: .leading)
         .padding(.horizontal, 28)
-        .padding(.top, 56)
-        .padding(.bottom, 28)
-        .frame(maxWidth: 480, alignment: .leading)
+        .padding(.bottom, 44)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
     }
 
     /// SHOOT → DEVELOP → SAVE → SHOOT WITH IT
@@ -302,19 +337,19 @@ struct GuideOverlay: View {
         HStack(spacing: 12) {
             Button(action: advance) {
                 Text(style.showMe)
-                    .font(style.font(14, true))
+                    .font(style.font(16, true))
                     .foregroundStyle(Color.black)
-                    .padding(.horizontal, 20)
-                    .frame(minHeight: 44)
-                    .background(style.accent, in: RoundedRectangle(cornerRadius: style.corner))
+                    .padding(.horizontal, 24)
+                    .frame(minHeight: 48)
+                    .background(backing(style.accent))
             }
             .buttonStyle(.plain)
             Button(action: close) {
                 Text(style.skip)
-                    .font(style.font(14, true))
+                    .font(style.font(16, false))
                     .foregroundStyle(style.text)
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
+                    .frame(minHeight: 48)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
