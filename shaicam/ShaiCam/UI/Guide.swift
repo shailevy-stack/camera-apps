@@ -93,6 +93,8 @@ struct GuideOverlay: View {
     let steps: [GuideStep]
     let style: GuideStyle
     let anchors: [String: Anchor<CGRect>]
+    /// Tells the screen which step is showing (KORN shows a control that's hidden on AUTO).
+    var onStep: (Int) -> Void = { _ in }
     let finish: () -> Void
     @State private var index = 0
 
@@ -118,14 +120,14 @@ struct GuideOverlay: View {
                 } else {
                     placedCaption(holes: holes, size: geo.size)
                 }
-                skipButton
-                    .frame(width: geo.size.width, alignment: .trailing)
             }
             .contentShape(Rectangle())
             .onTapGesture { advance() }
         }
         .transition(.opacity)
         .animation(.easeOut(duration: 0.2), value: index)
+        .onAppear { onStep(index) }
+        .onChange(of: index) { _, i in onStep(i) }
     }
 
     // MARK: Pieces
@@ -148,25 +150,6 @@ struct GuideOverlay: View {
             }
         }
         .fill(Color.black.opacity(shade), style: FillStyle(eoFill: true))
-    }
-
-    private var skipButton: some View {
-        Button(action: close) {
-            Text(style.skip)
-                .font(style.font(13, true))
-                .foregroundStyle(style.text)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 32)
-                .background(backing(style.panel))
-                .overlay(outline)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.trailing, 10)
-        .opacity(step.isIntro ? 0 : 1)          // the intro has its own Skip
-        .disabled(step.isIntro)
-        .accessibilityLabel("Skip the guide")
     }
 
     /// Capsule (Apparat) or square block (KORN).
@@ -234,8 +217,22 @@ struct GuideOverlay: View {
         .overlay(RoundedRectangle(cornerRadius: style.corner).stroke(style.line, lineWidth: 1))
     }
 
+    /// Skip · dots · Next. Skip lives in the caption (Shai, 2026-12-17): in a corner of the screen it
+    /// landed on the very controls being pointed at.
     private var footer: some View {
         HStack(spacing: 6) {
+            if !isLast {
+                Button(action: close) {
+                    Text(style.skip)
+                        .font(style.font(13, false))
+                        .foregroundStyle(style.secondary)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Skip the guide")
+                Spacer(minLength: 8)
+            }
             ForEach(dotSteps, id: \.self) { i in
                 Circle()
                     .fill(i == index ? style.accent : style.line)

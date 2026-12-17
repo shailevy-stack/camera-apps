@@ -22,6 +22,8 @@ struct CameraView: View {
     @State private var evDragStart: Double?
     /// The first-launch guide (Shai, 2026-12-17): over the real screen; again after every update.
     @State private var showGuide = false
+    /// The guide's long-exposure step: the [CONFETTI] / [LIVE ND] switch shows even with the shutter on AUTO.
+    @State private var guideShowsLongMode = false
 
     var body: some View {
         ZStack {
@@ -29,7 +31,7 @@ struct CameraView: View {
 
             VStack(spacing: 0) {
                 Header()
-                Telemetry()
+                Telemetry(forceLongMode: guideShowsLongMode)
                     .guideAnchor("telemetry")
 
                 ZStack {
@@ -124,8 +126,10 @@ struct CameraView: View {
         .preferredColorScheme(.dark)
         .overlayPreferenceValue(GuideAnchorKey.self) { anchors in
             if showGuide {
-                GuideOverlay(steps: KornGuide.steps, style: KornGuide.style, anchors: anchors) {
+                GuideOverlay(steps: KornGuide.steps, style: KornGuide.style, anchors: anchors,
+                             onStep: { i in guideShowsLongMode = KornGuide.steps[i].targets.contains("longmode") }) {
                     GuideGate.done(KornGuide.seenKey)
+                    guideShowsLongMode = false
                     withAnimation(.easeOut(duration: 0.2)) { showGuide = false }
                 }
             }
@@ -262,6 +266,8 @@ private struct Header: View {
 
 private struct Telemetry: View {
     @EnvironmentObject private var camera: ErrorCamera
+    /// Shown by the guide while it explains long exposures, whatever the shutter.
+    var forceLongMode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -286,7 +292,7 @@ private struct Telemetry: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .topTrailing) {
             // How a long shutter is built — tap to switch. Only matters once the shutter is set.
-            if camera.shutter != nil {
+            if camera.shutter != nil || forceLongMode {
                 Button {
                     camera.longMode = camera.longMode == .confetti ? .liveND : .confetti
                 } label: {

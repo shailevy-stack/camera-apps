@@ -44,7 +44,7 @@ enum KornGuide {
             place: .above),
         GuideStep(
             section: "04 / LONG EXPOSURES",
-            text: "**[CONFETTI] / [LIVE ND]**: past one frame, KORN builds a long exposure. Tap to choose how:\n\n**CONFETTI** shoots many short frames and takes each pixel from a random one. Gritty and broken.\n\n**LIVE ND** averages the frames into one smooth blur, like an ND filter. Clean.\n\nLong exposures are saved as JPG. The switch shows once the shutter is off AUTO.",
+            text: "**[CONFETTI] / [LIVE ND]**: past one frame, KORN builds a long exposure. Tap to choose how:\n\n**CONFETTI** shoots many short frames and takes each pixel from a random one. Gritty and broken.\n\n**LIVE ND** averages the frames into one smooth blur, like an ND filter. Clean.\n\nLong exposures are saved as JPG. The switch is here whenever the shutter is off AUTO.",
             targets: ["longmode"],
             fallback: ["telemetry"],
             place: .below),
