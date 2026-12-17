@@ -44,6 +44,12 @@ struct ProcessView: View {
         VStack(spacing: 0) {
             header
             imageArea
+                .overlay(alignment: .top) {
+                    // One-time tip (once per build): how an edit becomes a look to shoot with.
+                    GuideTip(key: ApparatGuide.processTipKey, text: ApparatGuide.processTip,
+                             style: ApparatGuide.style)
+                        .padding(.top, 8)
+                }
             tabs
             panelContent
                 .frame(height: 216)

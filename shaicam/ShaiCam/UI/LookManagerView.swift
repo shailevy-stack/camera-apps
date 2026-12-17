@@ -31,6 +31,9 @@ struct LookManagerView: View {
             }
             .frame(height: 56)
 
+            GuideTip(key: ApparatGuide.looksTipKey, text: ApparatGuide.looksTip, style: ApparatGuide.style)
+                .padding(.bottom, 6)
+
             List {
                 Section {
                     ForEach(edits.presets) { p in

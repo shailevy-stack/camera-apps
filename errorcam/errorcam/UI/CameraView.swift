@@ -20,6 +20,8 @@ struct CameraView: View {
     @State private var askStopFree = false
     /// Drag up / down on the viewfinder: exposure compensation, from where the drag began.
     @State private var evDragStart: Double?
+    /// The first-launch guide (Shai, 2026-12-17): over the real screen; again after every update.
+    @State private var showGuide = false
 
     var body: some View {
         ZStack {
@@ -28,6 +30,7 @@ struct CameraView: View {
             VStack(spacing: 0) {
                 Header()
                 Telemetry()
+                    .guideAnchor("telemetry")
 
                 ZStack {
                     PreviewView(renderer: camera.renderer, onTap: { imagePoint, viewPoint in
@@ -119,6 +122,15 @@ struct CameraView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .overlayPreferenceValue(GuideAnchorKey.self) { anchors in
+            if showGuide {
+                GuideOverlay(steps: KornGuide.steps, style: KornGuide.style, anchors: anchors) {
+                    GuideGate.done(KornGuide.seenKey)
+                    withAnimation(.easeOut(duration: 0.2)) { showGuide = false }
+                }
+            }
+        }
+        .onChange(of: showGuide) { _, on in if on { showMulti = false } }
         .confirmationDialog("STOP MULTI?", isPresented: $askStopFree, titleVisibility: .visible) {
             let n = camera.freeTaken
             Button(n == 1 ? "KEEP THE EXPOSURE TAKEN" : "KEEP THE \(n) EXPOSURES TAKEN") { camera.stopFree(keep: true) }
@@ -155,6 +167,8 @@ struct CameraView: View {
         .task {
             await camera.start()
             await gallery.requestAccess()
+            // After the camera and Photos permissions, so the real screen is behind it.
+            if GuideGate.due(KornGuide.seenKey) { showGuide = true }
         }
         // Camera Control button and volume buttons fire the shutter.
         .onCameraCaptureEvent { event in
@@ -215,6 +229,7 @@ private struct Header: View {
             }
             .buttonStyle(.plain)
             .disabled(baked)
+            .guideAnchor("save")
             .accessibilityLabel(raw ? "Saving RAW and JPG" : (baked ? "This shot is merged: saving JPG only" : "Saving JPG only"))
             Button { camera.toggleFront() } label: {
                 Text(camera.isFront ? "[FRONT]" : "[BACK]")
@@ -282,6 +297,7 @@ private struct Telemetry: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .guideAnchor("longmode")
             }
         }
         .padding(.horizontal, 14)
@@ -414,6 +430,7 @@ private struct ControlCells: View {
                 .buttonStyle(.plain)
                 // Double-tap a cell: back to its default — PUSH zero, SHUTTER · ISO AUTO, EXP.COMP ±0.
                 .simultaneousGesture(TapGesture(count: 2).onEnded { camera.reset(c) })
+                .guideAnchor(c == .depth ? "push" : (c == .shutter ? "shutter" : "expcomp"))
                 if c != Control.allCases.last {
                     Rectangle().fill(Theme.hairline).frame(width: 1)
                 }
@@ -626,6 +643,7 @@ private struct BottomBar: View {
                 Spacer(minLength: 2)
                 BoxedSegments(options: FilmMode.allCases, selection: $camera.mode) { $0.rawValue }
                     .layoutPriority(1)
+                    .guideAnchor("colour")
             }
             .frame(maxWidth: .infinity)
         }

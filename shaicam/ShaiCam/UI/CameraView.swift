@@ -31,13 +31,15 @@ struct CameraView: View {
     /// DISPLAY button (Shai, 2026-12-15): what the viewfinder shows; replaces the old Grid switch.
     @AppStorage("displayMode") private var displayRaw = DisplayMode.grid.rawValue
     private var display: DisplayMode { DisplayMode(rawValue: displayRaw) ?? .grid }
+    /// The first-launch guide (Shai, 2026-12-17): over the real screen; again after every update.
+    @State private var showGuide = false
 
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                TopBar(displayRaw: $displayRaw, showLUTManager: $showLUTs)
+                TopBar(displayRaw: $displayRaw, showLUTManager: $showLUTs, showGuide: $showGuide)
                     .overlay { if showMulti { closeCatcher } }
 
                 ZStack {
@@ -104,6 +106,7 @@ struct CameraView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .guideAnchor("viewfinder")
                 .overlay(alignment: .bottom) {
                     if let p = activeParam {
                         ParamDial(param: p, close: { activeParam = nil })
@@ -138,6 +141,7 @@ struct CameraView: View {
                                     .transition(.opacity)
                             } else {
                                 InfoStrip(active: $activeParam)
+                                    .guideAnchor("controls")
                             }
 
                             BottomBar(showStrip: $showStrip, showLatest: $showLatest, showGallery: $showGallery,
@@ -175,6 +179,17 @@ struct CameraView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .overlayPreferenceValue(GuideAnchorKey.self) { anchors in
+            if showGuide {
+                GuideOverlay(steps: ApparatGuide.steps, style: ApparatGuide.style, anchors: anchors) {
+                    GuideGate.done(ApparatGuide.seenKey)
+                    withAnimation(.easeOut(duration: 0.2)) { showGuide = false }
+                }
+            }
+        }
+        .onChange(of: showGuide) { _, on in
+            if on { activeParam = nil; showStrip = false; showMulti = false }
+        }
         .confirmationDialog("Stop the multiple exposure?", isPresented: $askStopFree, titleVisibility: .visible) {
             let n = camera.freeTaken
             Button(n == 1 ? "Keep the shot taken" : "Keep the \(n) shots taken") { camera.stopFree(keep: true) }
@@ -231,6 +246,8 @@ struct CameraView: View {
         .task {
             await camera.start()
             await gallery.requestAccess()
+            // After the camera and Photos permissions, so the real screen is behind it.
+            if GuideGate.due(ApparatGuide.seenKey) { showGuide = true }
         }
         .onAppear {
             if edits.selectedLook.isEmpty {        // first run: carry over the LUT chosen before looks existed
@@ -378,6 +395,7 @@ private struct TopBar: View {
     @Binding var displayRaw: Int
     @AppStorage(BatchEdits.pictureFormatKey) private var shareFormat = EditPipeline.Format.jpeg.rawValue
     @Binding var showLUTManager: Bool
+    @Binding var showGuide: Bool
     @State private var exportItems: ShareItems?
 
     private var res: CaptureResolution { camera.resolution }
@@ -436,6 +454,7 @@ private struct TopBar: View {
                 guard camera.proRAWSupported else { return }
                 camera.rawMode = camera.rawMode == .proRAW ? .bayer : .proRAW
             }
+            .guideAnchor("source")
 
             Rectangle().fill(Theme.border).frame(width: 1, height: 12)
 
@@ -505,6 +524,9 @@ private struct TopBar: View {
             Menu {
                 Button { showLUTManager = true } label: {
                     Label("Look Manager…", systemImage: "square.stack.3d.up")
+                }
+                Button { showGuide = true } label: {
+                    Label("How it works", systemImage: "questionmark.circle")
                 }
                 // A face anywhere in the frame drives focus and exposure; a tap still sets the spot.
                 Toggle("Face detection", isOn: $camera.faceDetection)
@@ -962,6 +984,7 @@ private struct BottomBar: View {
                     .frame(width: 48, height: 48)      // as wide as the library: the two sides mirror
                 }
                 .accessibilityLabel(showStrip ? "Hide looks" : "Show looks")
+                .guideAnchor("look")
             }
             .frame(maxWidth: .infinity)
         }
