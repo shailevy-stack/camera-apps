@@ -276,7 +276,7 @@ struct GalleryView: View {
         var jobs: [BatchEdits.Job] = []
         for a in selectedAssets {
             let id = a.localIdentifier
-            let r = EditClipboard.merge(copied, onto: edits.recipe(for: id) ?? EditRecipe())
+            let r = EditClipboard.merge(copied, onto: edits.recipe(for: id) ?? EditRecipe(), isRaw: gallery.hasRaw(a))
             edits.save(r, for: id)
             jobs.append(BatchEdits.Job(asset: a, recipe: r, grade: g))
         }

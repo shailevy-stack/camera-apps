@@ -19,6 +19,11 @@ enum BatchEdits {
 
     // MARK: - Share
 
+    /// Settings › Look profiles for non-RAW photos (Shai, 2026-12-17): off by default. Off = PROCESS on a
+    /// HEIC/JPEG has the edit tools only, and a pasted edit leaves the photo's look alone.
+    static let nonRawLooksKey = "nonRawLooks"
+    static var nonRawLooks: Bool { UserDefaults.standard.bool(forKey: nonRawLooksKey) }
+
     /// Settings › Share pictures as: JPEG (default) or HEIC.
     static let pictureFormatKey = "shareFormat"
     static var pictureFormat: EditPipeline.Format {

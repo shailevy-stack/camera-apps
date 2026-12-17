@@ -21,8 +21,14 @@ final class EditClipboard: ObservableObject {
     }
 
     /// The copied look over `target`'s own per-photo settings.
-    static func merge(_ copied: EditRecipe, onto target: EditRecipe) -> EditRecipe {
+    static func merge(_ copied: EditRecipe, onto target: EditRecipe, isRaw: Bool = true) -> EditRecipe {
         var r = copied
+        // A non-RAW photo takes no look unless Settings › Look profiles for non-RAW photos is on.
+        if !isRaw && !BatchEdits.nonRawLooks {
+            r.profileID = target.profileID
+            r.profileStrength = target.profileStrength
+            r.lookName = target.lookName
+        }
         r.crop = target.crop
         r.cropAspect = target.cropAspect
         r.rotation = target.rotation

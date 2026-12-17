@@ -16,6 +16,7 @@ struct ProcessView: View {
     @State private var panel: Panel = .profile
     @State private var showOriginal = false
     @State private var askPresetName = false
+    @AppStorage(BatchEdits.nonRawLooksKey) private var nonRawLooks = false
     @State private var presetName = ""
     /// The preset this edit started from (applied here, or shot with) — offered for updating.
     @State private var basedOn: UUID?
@@ -45,10 +46,13 @@ struct ProcessView: View {
             header
             imageArea
                 .overlay(alignment: .top) {
-                    // One-time tip (once per build): how an edit becomes a look to shoot with.
-                    GuideTip(key: ApparatGuide.processTipKey, text: ApparatGuide.processTip,
-                             style: ApparatGuide.style)
-                        .padding(.top, 8)
+                    // One-time tip (once per build): how an edit becomes a look to shoot with. RAW only:
+                    // presets are saved from DNGs.
+                    if engine.ready && engine.isRaw {
+                        GuideTip(key: ApparatGuide.processTipKey, text: ApparatGuide.processTip,
+                                 style: ApparatGuide.style)
+                            .padding(.top, 8)
+                    }
                 }
             tabs
             panelContent
@@ -57,6 +61,10 @@ struct ProcessView: View {
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear(perform: load)
+        // A HEIC/JPEG opens on the first tab it has.
+        .onChange(of: engine.ready) { _, ready in
+            if ready, !visiblePanels.contains(panel) { panel = visiblePanels.first ?? .light }
+        }
         .onChange(of: panel) { _, p in
             setTiles(p == .profile)
             cropApplied = false
@@ -299,7 +307,7 @@ struct ProcessView: View {
                         }
                         if let copied = clipboard.recipe {
                             pill("PASTE") {
-                                recipe = EditClipboard.merge(copied, onto: recipe)
+                                recipe = EditClipboard.merge(copied, onto: recipe, isRaw: engine.isRaw)
                                 toast = "Edit pasted"
                             }
                         }
@@ -350,10 +358,23 @@ struct ProcessView: View {
 
     // MARK: - Panels
 
+    /// Presets are for DNGs only (Shai, 2026-12-17). Looks on a HEIC/JPEG only with Settings › Look profiles
+    /// for non-RAW photos on — or when the photo already has one (so it can still be taken off).
+    private var visiblePanels: [Panel] {
+        Panel.allCases.filter { p in
+            if engine.isRaw { return true }
+            switch p {
+            case .presets: return false
+            case .profile: return nonRawLooks || recipe.profileID != nil
+            default: return true
+            }
+        }
+    }
+
     private var tabs: some View {
         ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 0) {
-            ForEach(Panel.allCases) { p in
+            ForEach(visiblePanels) { p in
                 Button { panel = p } label: {
                     CapsLabel(text: p.rawValue, color: panel == p ? Theme.text : Theme.secondary, size: 10)
                         .padding(.horizontal, 14)

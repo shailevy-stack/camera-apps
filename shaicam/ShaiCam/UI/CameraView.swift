@@ -397,6 +397,7 @@ private struct TopBar: View {
     @AppStorage(BatchEdits.pictureFormatKey) private var shareFormat = EditPipeline.Format.jpeg.rawValue
     @Binding var showLUTManager: Bool
     @Binding var showGuide: Bool
+    @AppStorage(BatchEdits.nonRawLooksKey) private var nonRawLooks = false
     @State private var exportItems: ShareItems?
 
     private var res: CaptureResolution { camera.resolution }
@@ -531,6 +532,8 @@ private struct TopBar: View {
                 }
                 // A face anywhere in the frame drives focus and exposure; a tap still sets the spot.
                 Toggle("Face detection", isOn: $camera.faceDetection)
+                // Off: PROCESS on a HEIC/JPEG has the edit tools only (Shai, 2026-12-17).
+                Toggle("Look profiles for non-RAW photos", isOn: $nonRawLooks)
                 // Every Share (library, photo, PROCESS) sends pictures in this format.
                 Picker("Share pictures as", selection: $shareFormat) {
                     Text("JPEG — opens everywhere").tag(EditPipeline.Format.jpeg.rawValue)
