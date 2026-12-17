@@ -92,6 +92,7 @@ struct CameraView: View {
                                      kelvin: Int((camera.temperature / 50).rounded()) * 50,
                                      showWB: wbDragStart != nil || !camera.wbAuto,
                                      focusing: camera.isFocusing)
+                            .guideAnchor("focus")
                             .position(p)
                             .animation(.easeOut(duration: 0.18), value: camera.facePoint)
                     }

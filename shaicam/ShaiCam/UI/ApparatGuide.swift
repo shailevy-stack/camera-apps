@@ -32,9 +32,10 @@ enum ApparatGuide {
             targets: ["source"]),
         GuideStep(
             section: "1 · THE CAMERA",
-            text: "Drag ↕ for exposure, ↔ for white balance.\n\nDouble-tap for a quick capture in full auto at maximum quality. Shoot now, fix it later.",
-            targets: ["viewfinder"],
-            place: .inside),
+            text: "The focus square: tap to move it. Drag up or down for exposure, sideways for white balance; the readouts show beside the square.\n\nDouble-tap for a quick capture in full auto at maximum quality. Shoot now, fix it later.",
+            targets: ["focus"],
+            fallback: ["viewfinder"],
+            place: .below),
         GuideStep(
             section: "1 · THE CAMERA",
             text: "Tap any value to set it. **AUTO** hands it back.",
