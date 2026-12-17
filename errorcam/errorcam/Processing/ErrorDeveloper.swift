@@ -579,7 +579,7 @@ final class FreeMultiStack {
     func finish() -> (result: FrameStack.Result, stack: FrameStack)? {
         guard let o = outer, let first else { return nil }
         let image = CIImage(cvPixelBuffer: o, options: [.colorSpace: ErrorDeveloper.linear])
-        var note = String(format: "KORN multiple exposure FREE %d/%d %@ look %@", merged, count, blend.rawValue, first.mode.stock)
+        var note = String(format: "KORN multiple exposure FREE %d %@ look %@", merged, blend.rawValue, first.mode.stock)
         if merged == 1 { note = first.note }                     // one exposure kept: a plain photo
         outer = nil
         spare = nil

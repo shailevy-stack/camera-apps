@@ -65,7 +65,8 @@ struct CameraView: View {
                     }
                     if camera.shutterBlink { Color.black }
                     if camera.freeCount > 0 {
-                        FreeCounter(taken: camera.freeTaken, count: camera.freeCount, stop: { askStopFree = true })
+                        FreeCounter(taken: camera.freeTaken, count: camera.freeCount,
+                                    done: { camera.stopFree(keep: true) }, stop: { askStopFree = true })
                             .frame(maxHeight: .infinity, alignment: .top)
                             .padding(.top, 52)
                     }
@@ -623,7 +624,7 @@ private struct BottomBar: View {
                         Rectangle().fill(Theme.accent).frame(width: 48, height: 48)
                     }
                     if camera.multiCount > 1 && !camera.exposing {        // multiple exposure armed
-                        Text("×\(camera.multiCount)").font(Mono.font(14, bold: true)).foregroundStyle(Theme.bg)
+                        Text(camera.multiIsFree ? "FREE" : "×\(camera.multiCount)").font(Mono.font(14, bold: true)).foregroundStyle(Theme.bg)
                     }
                 }
             }
@@ -635,7 +636,7 @@ private struct BottomBar: View {
                 Button { showMulti.toggle() } label: {
                     VStack(spacing: 3) {
                         CapsLabel(text: "MULTI", color: showMulti ? Theme.accent : Theme.secondary, size: 9)
-                        Text(camera.multiCount > 1 ? "×\(camera.multiCount)" : "OFF")
+                        Text(camera.multiCount > 1 ? (camera.multiIsFree ? "FREE" : "×\(camera.multiCount)") : "OFF")
                             .font(Mono.font(12, bold: true))
                             .foregroundStyle(camera.multiCount > 1 ? Theme.accent : Theme.muted)
                     }
@@ -696,7 +697,9 @@ private struct MultiPanel: View {
             HStack(spacing: 0) {
                 CapsLabel(text: "MULTI", color: Theme.accent).frame(width: 58, alignment: .leading)
                 // ×2…×5, then OFF, then [X] (Shai, 2026-12-16; OFF was in the lower right corner).
+                // FREE has no count (up to 50, ends with [DONE]): the count chips step back.
                 BoxedSegments(options: Array(2...5), selection: $camera.multiCount) { "×\($0)" }
+                    .opacity(camera.multiCount > 1 && camera.multiIsFree ? 0.35 : 1)
                 let off = camera.multiCount == 1
                 Button {
                     camera.multiCount = 1
@@ -769,10 +772,11 @@ private struct LensRow: View {
     }
 }
 
-/// FREE multiple exposure: which exposure of N was just taken, and [X] to stop.
+/// FREE multiple exposure: exposures taken (up to 50), [DONE] to merge and save, [X] to stop.
 private struct FreeCounter: View {
     let taken: Int
     let count: Int
+    let done: () -> Void
     let stop: () -> Void
 
     var body: some View {
@@ -783,6 +787,16 @@ private struct FreeCounter: View {
                 .lineLimit(1).fixedSize()
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(Theme.accent)
+            if taken < count {
+                Button(action: done) {
+                    Text("[DONE]").font(Mono.font(14, bold: true)).foregroundStyle(Theme.text)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.black.opacity(0.7))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Done, merge and save")
+            }
             Button(action: stop) {
                 Text("[X]").font(Mono.font(14, bold: true)).foregroundStyle(Theme.text)
                     .padding(.horizontal, 10).padding(.vertical, 5)

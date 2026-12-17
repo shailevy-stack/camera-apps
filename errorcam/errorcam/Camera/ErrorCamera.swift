@@ -62,6 +62,8 @@ final class ErrorCamera: NSObject, ObservableObject {
     static let freeInterval: Double = -1
     static let multiIntervals: [Double] = [0.2, 0.5, 1.0, freeInterval]
     var multiIsFree: Bool { multiInterval == Self.freeInterval }
+    /// FREE has no set count: shoot until [DONE], up to this many (Shai, 2026-12-17).
+    static let freeMax = 50
     /// FREE multiple exposure in progress: exposures taken so far (0 = no run) and how many it takes.
     @Published private(set) var freeTaken = 0
     @Published private(set) var freeCount = 0
@@ -186,7 +188,7 @@ final class ErrorCamera: NSObject, ObservableObject {
 
     /// main: a new FREE run.
     private func startFree() -> FreeMultiStack {
-        let run = FreeMultiStack(count: multiCount, blend: multiBlend)
+        let run = FreeMultiStack(count: Self.freeMax, blend: multiBlend)
         run.onSettled = { [weak self] run, keep in
             self?.developQueue.async { self?.settleFree(run, keep: keep) }
         }
