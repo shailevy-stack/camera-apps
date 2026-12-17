@@ -334,6 +334,10 @@ struct ProcessView: View {
                 }
             }
             .padding(10)
+            // On the photo itself, not the whole area: a photo scaled down to fit keeps COPY / PASTE
+            // inside its edges (Shai, 2026-12-17).
+            .frame(width: fit.width > 1 ? min(fit.width, bounds.width) : bounds.width,
+                   height: fit.height > 1 ? min(fit.height, bounds.height) : bounds.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())

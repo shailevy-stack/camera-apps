@@ -358,6 +358,7 @@ struct AssetThumbnail: View {
     @EnvironmentObject private var edits: EditStore
     @State private var image: UIImage?
     @State private var requestID: PHImageRequestID?
+    @State private var loadID = 0
     @State private var hasRaw = false
 
     var body: some View {
@@ -399,10 +400,16 @@ struct AssetThumbnail: View {
 
     /// An edited RAW shows its edit (Photos only has the original); anything else comes from Photos.
     private func load() {
+        // A newer load wins: a slow Photos request (the original) must not land over the edited preview.
+        loadID += 1
+        let mine = loadID
+        if let requestID { gallery.cancel(requestID); self.requestID = nil }
         if let edited = edits.previewImage(for: asset.localIdentifier) {
             image = edited
         } else {
-            requestID = gallery.requestImage(for: asset, size: CGSize(width: 330, height: 440)) { image = $0 }
+            requestID = gallery.requestImage(for: asset, size: CGSize(width: 330, height: 440)) { img in
+                if mine == loadID { image = img }
+            }
         }
     }
 }
@@ -644,6 +651,8 @@ private struct ZoomableAssetView: View {
     @EnvironmentObject private var gallery: GalleryModel
     @EnvironmentObject private var edits: EditStore
     @State private var image: UIImage?
+    @State private var loadID = 0
+    @State private var requestID: PHImageRequestID?
     @State private var zoom = ZoomPan()
     @State private var pinchStart: ZoomPan?
     @State private var panStart: CGSize?
@@ -705,14 +714,22 @@ private struct ZoomableAssetView: View {
         }
     }
 
+    /// Exiting PROCESS showed the old picture (Shai, 2026-12-17): each save during the edit started a
+    /// Photos request for the original, and a slow one (a RAW) landed after the new preview. Now only the
+    /// newest load may set the picture, and older requests are cancelled.
     private func load(_ size: CGSize) {
+        loadID += 1
+        let mine = loadID
+        if let requestID { gallery.cancel(requestID); self.requestID = nil }
         if let edited = edits.previewImage(for: asset.localIdentifier) {
             image = edited
             return
         }
         let px: CGFloat = 3 * 2
-        gallery.requestImage(for: asset, size: CGSize(width: size.width * px, height: size.height * px),
-                             contentMode: .aspectFit) { image = $0 }
+        requestID = gallery.requestImage(for: asset, size: CGSize(width: size.width * px, height: size.height * px),
+                                         contentMode: .aspectFit) { img in
+            if mine == loadID { image = img }
+        }
     }
 
 }
