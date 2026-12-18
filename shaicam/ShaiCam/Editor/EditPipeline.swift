@@ -184,8 +184,9 @@ enum EditPipeline {
     //  · below zero ("softer than neutral"): the micro-detail boost goes the rest of the way down and an
     //    inverse unsharp mask on luminance — L' = L − a·(L − Gσ*L) — lowers fine edge contrast.
     // ProRAW files also carry Apple's Smart HDR local tone map, which lifts shadows and holds highlights
-    // region by region. It's off by default (2026-12-18), so ProRAW feeds the look the same plain linear
-    // frame as sensor RAW; the Smart HDR slider (Light tab) dials Apple's amount back in. All of it is deterministic, so preview, capture and export agree.
+    // region by region. It's on at Apple's amount by default (the live view shows it too); the Smart HDR
+    // slider (Light tab) dials it down to off. ProRAW is then translated towards the sensor-RAW develop
+    // (ProRAWTranslation). All of it is deterministic, so preview, capture and export agree.
 
     /// Per-filter defaults, read before anything is changed.
     private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float, ltm: Float)] = [:]
@@ -799,7 +800,7 @@ final class EditSource {
             if raw.neutralTint != tint { raw.neutralTint = tint }
             EditPipeline.setSourceDetail(raw, r)
             EditPipeline.setSourceNoise(raw, r)
-            return raw.outputImage
+            return raw.outputImage.map { ProRAWTranslation.apply($0, raw: raw) }
         }
         guard let img = processed else { return nil }
         guard r.hasWhiteBalance else { return img }

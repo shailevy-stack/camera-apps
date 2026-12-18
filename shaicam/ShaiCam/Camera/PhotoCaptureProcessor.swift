@@ -20,6 +20,8 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     /// Calibration shots: Apple's processed photo of the same frame, and the RAW develop (before the
     /// look), for the RAW match of cameras without RAW (InputProfile).
     private let learnBridge: ((Data, CIImage) -> Void)?
+    /// ProRAW calibration pair shots: the develop before the translation (nil when the develop failed).
+    private let pairSample: ((CIImage?) -> Void)?
     private let completion: (Result<UIImage?, Error>) -> Void
     /// The real sizes this shot is taken at (RAW, Apple's processed photo), as soon as they're known.
     var measured: ((CMVideoDimensions, CMVideoDimensions) -> Void)?
@@ -38,7 +40,9 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
          rawSaved: ((String, RawDeveloper.Output?) -> Void)? = nil,
          learnBridge: ((Data, CIImage) -> Void)? = nil,
          shotSaved: ((String) -> Void)? = nil,
+         pairSample: ((CIImage?) -> Void)? = nil,
          completion: @escaping (Result<UIImage?, Error>) -> Void) {
+        self.pairSample = pairSample
         self.calibrate = calibrate
         self.rawSaved = rawSaved
         self.shotSaved = shotSaved
@@ -80,8 +84,8 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        if let e = error ?? captureError { completion(.failure(e)); return }
-        guard dng != nil || processed != nil else { completion(.failure(CamError.noRawData)); return }
+        if let e = error ?? captureError { pairSample?(nil); completion(.failure(e)); return }
+        guard dng != nil || processed != nil else { pairSample?(nil); completion(.failure(CamError.noRawData)); return }
 
         let saveMode = saveMode
         var options = options
@@ -91,6 +95,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
         let developed = developed, completion = completion, calibrate = calibrate, rawSaved = rawSaved
         let shotSaved = shotSaved
         let learnBridge = learnBridge
+        let pairSample = pairSample
         // Serial queue: one develop at a time keeps memory in check.
         developQueue.async {
             let result: RawDeveloper.Output?
@@ -104,6 +109,7 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate {
                 result = nil
             }
             developed(result?.thumbnail)          // thumbnail shows before Photos is done
+            pairSample?(dng != nil ? result?.untranslated : nil)
             if let base = result?.base { calibrate?(base) }
             if options.look != .apple, dng != nil, let processed, let base = result?.base {
                 learnBridge?(processed, base)

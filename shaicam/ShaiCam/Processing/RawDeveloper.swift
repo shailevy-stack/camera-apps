@@ -62,6 +62,9 @@ enum RawDeveloper {
         let thumbnail: UIImage?
         /// Developed image before the LUT (cropped, mirrored) — used to calibrate the preview.
         var base: CIImage? = nil
+        /// The develop before the ProRAW translation and the highlight shoulder (cropped): what the
+        /// ProRAW → sensor RAW calibration compares.
+        var untranslated: CIImage? = nil
         /// RAW-only shots: a screen-size JPEG of the photo with its look, for the in-app gallery.
         var preview: Data? = nil
         /// The exposure (stops) the develop was anchored to, and whether highlights were recovered —
@@ -149,7 +152,9 @@ enum RawDeveloper {
         }
 
         guard let developed = raw.outputImage else { return nil }   // already upright
-        let cropped = crop(developed, by: c)
+        let untranslated = crop(developed, by: c)
+        // ProRAW: translated towards the sensor-RAW develop the looks are built on (ProRAWTranslation).
+        let cropped = ProRAWTranslation.apply(untranslated, raw: raw)
         // Plain develop (for calibrating the viewfinder), and the photo with the look applied.
         var base = rollOffHighlights(cropped)
         if options.recoverHighlights { base = recoverHighlights(base) }
@@ -159,6 +164,7 @@ enum RawDeveloper {
         let image = EditPipeline.process(cropped, look, applier: options.grade.map { LUTApplier(grade: $0) }, noise: noise)
         var out = finish(image, base: base, metadata: metadata, options: options, thumbnailOnly: thumbnailOnly)
         out?.anchorEV = Double(anchorEV)
+        out?.untranslated = untranslated
         out?.recoveredHighlights = options.recoverHighlights
         return out
     }

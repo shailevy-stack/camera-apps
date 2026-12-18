@@ -42,11 +42,9 @@ struct EditRecipe: Codable, Equatable {
     var sharpRadius: Double = 0.5              // 0...1
     /// Apple's Smart HDR local tone mapping stored in ProRAW files (1 = Apple's default, 0 = off).
     /// Mostly lifts shadows (and holds highlights) region by region, like Apple's own photo.
-    /// Off by default (Shai, 2026-12-18): with it on, ProRAW reached the LUT with highlights already
-    /// pulled down and still coloured, so a film look rolled them off a second time (grey, yellowish
-    /// highlights next to the same look on sensor RAW). Off, ProRAW develops as a plain linear frame
-    /// like sensor RAW, and the look's own shoulder does the roll-off. Edits saved earlier keep their value.
-    var smartHDR: Double = 0                   // 0...1
+    /// (2026-12-18: briefly off by default in build 202612181042; back on. Turning it off didn't change
+    /// ProRAW's highlights, the exposure anchor just lifted the frame again. ProRAWTranslation does that job.)
+    var smartHDR: Double = 1                   // 0...1
     // Noise reduction — per photo (depends on its ISO), nil = automatic. Never part of a preset.
     var noiseReduction: Double? = nil          // luminance, 0...1
     var colorNoiseReduction: Double? = nil     // colour, 0...1
@@ -128,7 +126,7 @@ struct EditRecipe: Codable, Equatable {
         r.shadowAmount *= k; r.highlightAmount *= k
         r.mistAmount *= k
         r.sharpness *= k
-        r.smartHDR *= k                             // neutral is off
+        r.smartHDR = 1 + (r.smartHDR - 1) * k       // neutral is Apple's full amount
         r.vignette *= k
         return r
     }

@@ -553,6 +553,15 @@ private struct TopBar: View {
                         .disabled(camera.bridgeShots == 0)
                         Button("Reset RAW match", role: .destructive) { camera.resetBridge() }
                     }
+                    // ProRAW → sensor RAW translation (2026-12-18): calibrated with pairs of shots.
+                    Section("ProRAW → sensor RAW · \(camera.translationPairs) pairs") {
+                        Toggle("Calibrate: shoot pairs", isOn: $camera.pairCalibration)
+                        Toggle("Apply to ProRAW", isOn: $camera.proRAWTranslationOn)
+                        Button("Export ProRAW match") {
+                            camera.exportTranslation { urls in if !urls.isEmpty { exportItems = ShareItems(urls: urls) } }
+                        }
+                        Button("Reset ProRAW match", role: .destructive) { camera.resetTranslation() }
+                    }
                 } label: {
                     Label("Developer", systemImage: "wrench.and.screwdriver")
                 }
@@ -600,6 +609,7 @@ private struct ViewfinderOverlay: View {
         var parts: [String] = []
         if camera.multiCount > 1 { parts.append("MULTI ×\(camera.multiCount)") }
         if camera.flashOn && !camera.isFront { parts.append("FLASH") }
+        if camera.pairCalibration { parts.append("CALIBRATING PRORAW · PAIRS") }
         return parts.joined(separator: " · ")
     }
 

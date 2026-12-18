@@ -171,7 +171,7 @@ extension RawDeveloper {
         for raw in raws {
             raw.exposure = ev
             raw.scaleFactor = scale
-            if let img = raw.outputImage { images.append(centreCrop(img, by: c)) }
+            if let img = raw.outputImage { images.append(centreCrop(ProRAWTranslation.apply(img, raw: raw), by: c)) }
         }
         guard images.count >= 2, let merged = merge(images, blend: blend) else { return nil }
 
@@ -359,7 +359,7 @@ extension RawDeveloper {
             raw.exposure = ev
             raw.scaleFactor = croppedMP > mp * 1.05 ? Float(sqrt(mp / croppedMP)) : 1
             guard let out = raw.outputImage else { continue }
-            var img = toOrigin(centreCrop(out, by: c))
+            var img = toOrigin(centreCrop(ProRAWTranslation.apply(out, raw: raw), by: c))
             if o.mirror {
                 img = img.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -img.extent.width, y: 0))
                 img = toOrigin(img)

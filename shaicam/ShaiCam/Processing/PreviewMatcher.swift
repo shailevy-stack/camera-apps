@@ -20,9 +20,9 @@ final class PreviewMatcher {
     static let quantiles = 33
     private static let decay: Float = 0.85
     private static let version = "v12"  // v12: Smart HDR on by default; learns shape and colour, not brightness
-    /// ProRAW only: v13 = Smart HDR off by default (2026-12-18), so ProRAW's viewfinder relearns
-    /// from the new develop; sensor RAW keeps what it has learned.
-    private static func fileVersion(for key: String) -> String { key.contains("-proraw-") ? "v13" : version }
+    /// ProRAW only: v14 = the ProRAW → sensor RAW translation (2026-12-18), so ProRAW's viewfinder relearns
+    /// from the new develop; sensor RAW keeps what it has learned. (v13: Smart HDR off, reverted.)
+    private static func fileVersion(for key: String) -> String { key.contains("-proraw-") ? "v14" : version }
 
     let key: String
     private(set) var shots: Int

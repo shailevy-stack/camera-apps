@@ -132,6 +132,18 @@ final class CameraController: NSObject, ObservableObject {
     @Published private(set) var lastShotID: String?
     @Published private(set) var shutterBlink = false
     @Published var errorMessage: String?
+    /// Developer › ProRAW calibration (Shai, 2026-12-18): while on, one shutter press shoots the same scene
+    /// in ProRAW, then in sensor RAW (both saved), and the pair teaches the ProRAW → sensor RAW
+    /// translation. Off at every launch.
+    @Published var pairCalibration = false
+    /// Pairs the ProRAW translation has learned on this phone.
+    @Published private(set) var translationPairs = ProRAWTranslation.shared.pairCount
+    /// Developer switch: apply the translation to ProRAW (for comparing).
+    @Published var proRAWTranslationOn = ProRAWTranslation.shared.enabled {
+        didSet { ProRAWTranslation.shared.enabled = proRAWTranslationOn }
+    }
+    /// main: a calibration pair is being shot.
+    private var pairInFlight = false
     /// Luminance histogram of the graded preview, 0...1 per bin.
     @Published private(set) var histogram: [Float] = []
 
@@ -1236,9 +1248,86 @@ final class CameraController: NSObject, ObservableObject {
         session.commitConfiguration()
     }
 
-    func capture(saveOverride: SaveMode? = nil, single: Bool = false, rawOverride: RawMode? = nil) {
+    // MARK: - ProRAW calibration pairs (Shai, 2026-12-18)
+
+    /// One press: the scene in ProRAW, then (once that's developed) in sensor RAW, both saved like any
+    /// shot. Both develops, before the translation and the look, teach ProRAWTranslation.
+    private func capturePair() {
+        guard !pairInFlight else { return }
+        guard proRAWSupported, !isFront else {
+            errorMessage = "ProRAW calibration needs ProRAW on a back camera."
+            return
+        }
+        pairInFlight = true
+        errorMessage = "Calibration: ProRAW, then sensor RAW. Hold still."
+        sessionQueue.async { [self] in
+            setSessionRaw(.proRAW)
+            DispatchQueue.main.async { [self] in
+                capture(single: true, rawOverride: .proRAW, pairSample: { [weak self] proImage in
+                    let pro = proImage.flatMap(ProRAWTranslation.sample)
+                    guard let self else { return }
+                    self.sessionQueue.async { [self] in
+                        guard let pro else { endPair("Calibration: the ProRAW shot didn't develop."); return }
+                        setSessionRaw(.bayer)
+                        DispatchQueue.main.async { [self] in
+                            capture(single: true, rawOverride: .bayer, pairSample: { [weak self] sensorImage in
+                                guard let self else { return }
+                                let sensor = sensorImage.flatMap(ProRAWTranslation.sample)
+                                var text = "Calibration: the sensor RAW shot didn't develop."
+                                if let sensor {
+                                    text = ProRAWTranslation.shared.add(pro: pro, sensor: sensor) != nil
+                                        ? "ProRAW calibration: pair \(ProRAWTranslation.shared.pairCount) learned."
+                                        : "Calibration: pair unusable (too dark?). Try a brighter scene."
+                                }
+                                self.sessionQueue.async { self.endPair(text) }
+                            })
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    /// sessionQueue: back to the chosen RAW, report.
+    private func endPair(_ text: String) {
+        setSessionRaw(rawModeSnapshot)
+        let pairs = ProRAWTranslation.shared.pairCount
+        DispatchQueue.main.async {
+            self.pairInFlight = false
+            self.translationPairs = pairs
+            self.errorMessage = text
+        }
+    }
+
+    /// sessionQueue: the photo output in this RAW kind (calibration pairs).
+    private func setSessionRaw(_ mode: RawMode) {
+        guard configured, sessionRawMode != mode else { return }
+        sessionRawMode = mode
+        session.beginConfiguration()
+        configurePhotoOutput()
+        session.commitConfiguration()
+    }
+
+    func exportTranslation(_ done: @escaping ([URL]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let urls = ProRAWTranslation.shared.exportFiles()
+            DispatchQueue.main.async { done(urls) }
+        }
+    }
+
+    func resetTranslation() {
+        ProRAWTranslation.shared.reset()
+        translationPairs = ProRAWTranslation.shared.pairCount
+    }
+
+    func capture(saveOverride: SaveMode? = nil, single: Bool = false, rawOverride: RawMode? = nil,
+                 pairSample: ((CIImage?) -> Void)? = nil) {
         if multiCount > 1 && !single {
             if multiIsFree { captureFree() } else { captureMulti() }
+            return
+        }
+        if pairCalibration && !single && rawOverride == nil {
+            capturePair()
             return
         }
         let chosenMode = rawOverride ?? rawMode, chosenSave = saveOverride ?? saveMode, chosenLook = baseLook, grade = grade, angle = captureAngle
@@ -1421,6 +1510,7 @@ final class CameraController: NSObject, ObservableObject {
                         self?.onShotSaved?(assetID, info)
                     }
                 },
+                pairSample: pairSample,
                 completion: { [weak self] result in self?.captureFinished(id: id, result: result) })
             if let shotDevice = device?.uniqueID {
                 let rawUsed: RawMode? = wantRaw ? mode : nil
