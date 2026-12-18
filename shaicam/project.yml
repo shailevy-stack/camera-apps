@@ -21,6 +21,9 @@ targets:
       # Built-in RAW match (Shai's iPhone 18 Pro, main camera, 2026-12-16)
       - path: ShaiCam/Resources/RawMatch
         buildPhase: resources
+      # Built-in ProRAW → sensor RAW match (Shai's 6 calibration pairs, 2026-12-18)
+      - path: ShaiCam/Resources/ProRAWMatch
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ws.shai.cam

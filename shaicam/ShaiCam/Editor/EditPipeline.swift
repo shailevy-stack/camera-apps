@@ -739,6 +739,8 @@ final class EditSource {
     let noise: EditPipeline.NoiseContext
     /// Processed photos: the decoded image (linear, upright), at preview size when asked.
     private let processed: CIImage?
+    /// ProRAW: log2 of the develop's median luminance, for the ProRAW translation (measured once).
+    private var proMidtone: Float?
     var isRaw: Bool { raw != nil }
 
     /// White point a processed photo is taken to be balanced to.
@@ -800,7 +802,11 @@ final class EditSource {
             if raw.neutralTint != tint { raw.neutralTint = tint }
             EditPipeline.setSourceDetail(raw, r)
             EditPipeline.setSourceNoise(raw, r)
-            return raw.outputImage.map { ProRAWTranslation.apply($0, raw: raw) }
+            guard let out = raw.outputImage else { return nil }
+            // ProRAW: translated towards the sensor-RAW develop, around this photo's midtone (measured once).
+            guard raw.isLocalToneMapSupported, ProRAWTranslation.shared.active else { return out }
+            if proMidtone == nil { proMidtone = ProRAWTranslation.midtone(raw: raw) }
+            return ProRAWTranslation.apply(out, raw: raw, midtone: proMidtone)
         }
         guard let img = processed else { return nil }
         guard r.hasWhiteBalance else { return img }

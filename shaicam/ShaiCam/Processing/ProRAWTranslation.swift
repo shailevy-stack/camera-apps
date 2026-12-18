@@ -25,10 +25,16 @@ import UIKit
 final class ProRAWTranslation {
     static let shared = ProRAWTranslation()
 
-    // Curve grid: log2 luminance from x0 in steps of `step` (−10 … +4 stops around linear 1.0).
-    static let x0: Float = -10
+    // Curve grid: stops from the photo's own midtone (median luminance), −6 … +6 in quarter stops.
+    // Relative to the midtone because scenes differ: in Shai's first 6 pairs the midtones spread over
+    // 4 stops, and on an absolute scale their highlights landed on different nodes (v1 fit, 2026-12-18).
+    static let x0: Float = -6
     static let step: Float = 0.25
-    static let nodes = 57
+    static let nodes = 49
+    /// Below this (stops from the midtone) sensor RAW is mostly noise: not learned, the value there is held.
+    static let lowestLearned: Float = -4
+    /// A node needs this many pairs; their middle value is used, so one odd pair can't pull the curve.
+    static let minPairsPerNode = 2
     /// Quantiles stored per pair.
     static let quantiles = 64
     /// Brightness bands for the colour amount.
@@ -67,19 +73,52 @@ final class ProRAWTranslation {
     // MARK: - Apply
 
     /// The develop of a ProRAW file, translated towards the sensor-RAW develop. Anything else unchanged.
-    static func apply(_ image: CIImage, raw: CIRAWFilter) -> CIImage {
+    /// `midtone`: log2 of the develop's median luminance, when the caller has it (else measured here).
+    static func apply(_ image: CIImage, raw: CIRAWFilter, midtone: Float? = nil) -> CIImage {
         guard raw.isLocalToneMapSupported else { return image }    // ProRAW only (sensor RAW has no Smart HDR map)
-        return shared.translate(image)
+        return shared.translate(image, midtone: midtone)
     }
 
-    func translate(_ image: CIImage) -> CIImage {
+    /// Whether a ProRAW develop would be changed at all (so callers can skip measuring).
+    var active: Bool { enabled && lock.withLock { curveImage != nil } }
+
+    func translate(_ image: CIImage, midtone: Float? = nil) -> CIImage {
         guard enabled, let curve = lock.withLock({ curveImage }), let k = Self.kernel else { return image }
         let e = image.extent
         guard e.width > 0, e.height > 0 else { return image }
+        guard let mid = midtone ?? Self.midtone(of: image) else { return image }
         let ce = curve.extent
         let out = k.apply(extent: e, roiCallback: { i, r in i == 0 ? r : ce },
-                          arguments: [image, curve.samplingLinear(), Self.x0, Self.step, Float(Self.nodes)])
+                          arguments: [image, curve.samplingLinear(), Self.x0 + mid, Self.step, Float(Self.nodes)])
         return out?.cropped(to: e) ?? image
+    }
+
+    /// log2 of the median luminance of a RAW's develop, measured on a small develop (the filter's scale is
+    /// set low for it and put back), so it costs no full-size decode. `framed` crops it like the photo.
+    static func midtone(raw: CIRAWFilter, framed: (CIImage) -> CIImage = { $0 }) -> Float? {
+        guard raw.isLocalToneMapSupported, shared.active else { return nil }
+        let keep = raw.scaleFactor
+        let native = raw.nativeSize
+        raw.scaleFactor = Float(min(1, 320 / max(native.width, native.height, 1)))
+        defer { raw.scaleFactor = keep }
+        guard let img = raw.outputImage else { return nil }
+        return midtone(of: framed(img))
+    }
+
+    /// log2 of the median luminance of a develop (one small render).
+    static func midtone(of image: CIImage) -> Float? {
+        guard let px = sample(image) else { return nil }
+        var y: [Float] = []
+        y.reserveCapacity(px.count / 4)
+        var i = 0
+        while i + 3 < px.count {
+            let l = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]
+            if l > 1e-5 { y.append(l) }
+            i += 4
+        }
+        guard y.count > 100 else { return nil }
+        y.sort()
+        return log2(y[y.count / 2])
     }
 
     private static let kernel = CIKernel(source: """
@@ -145,13 +184,10 @@ final class ProRAWTranslation {
         }
     }
 
-    /// "+2 st −0.1 · +3 st −0.4 …": what the curve does a few stops above the midtone (the midtone is
-    /// about −2.5 stops on this scale), and the colour amount there.
+    /// What the curve does from 3 stops below to 3 stops above the midtone: stops added, colour amount.
     func describe() -> String {
-        let mid: Float = -2.5
-        return [0, 1, 2, 3, 4].map { k -> String in
-            let x = mid + Float(k)
-            let i = Self.node(x)
+        return [-3, -2, -1, 0, 1, 2, 3].map { k -> String in
+            let i = Self.node(Float(k))
             return String(format: "mid%+d: %+.2f st, colour %.2f", k, Double(delta[i]), Double(chroma[i]))
         }.joined(separator: " · ")
     }
@@ -228,8 +264,8 @@ final class ProRAWTranslation {
 
     private func refit() {
         let src = pool
-        delta = Self.fitted(src, offset: 0, count: Self.quantiles, window: 0.35, neutral: 0, range: -1.5...1.5)
-        chroma = Self.fitted(src, offset: Self.quantiles * 2, count: Self.bands, window: 0.9, neutral: 1, range: 0.75...1.3)
+        delta = Self.fitted(src, offset: 0, count: Self.quantiles, neutral: 0, range: -1...1)
+        chroma = Self.fitted(src, offset: Self.quantiles * 2, count: Self.bands, neutral: 1, range: 0.75...1.3)
         // The curve must keep tones in order: x + delta never goes down.
         for i in 1..<Self.nodes {
             let prev = Float(i - 1) * Self.step + delta[i - 1]
@@ -244,24 +280,46 @@ final class ProRAWTranslation {
                              size: CGSize(width: Self.nodes, height: 1), format: .RGBAf, colorSpace: nil)
     }
 
-    /// Weighted average of the points near each node, gaps filled, ends held, lightly smoothed.
-    private static func fitted(_ src: [[Float]], offset: Int, count: Int, window: Float,
+    /// Index of the median quantile in a stored pair (q = 0.5 on the pair's quantile spacing).
+    private static let medianQuantile: Int = {
+        let a: Double = (0.5 - 0.005) / 0.993
+        let t: Double = 1 - (1 - a).squareRoot()
+        return Int((t * Double(ProRAWTranslation.quantiles - 1)).rounded())
+    }()
+
+    /// Per node: each pair's value there (stops from that pair's own midtone, only inside the range it
+    /// really has data for, never below `lowestLearned`), the middle value across pairs; then the ends
+    /// held, gaps filled in a straight line, lightly smoothed.
+    private static func fitted(_ src: [[Float]], offset: Int, count: Int,
                                neutral: Float, range: ClosedRange<Float>) -> [Float] {
-        var sum = [Float](repeating: 0, count: nodes), wsum = [Float](repeating: 0, count: nodes)
+        var perNode = [[Float]](repeating: [], count: nodes)
         for pair in src {
+            let mid = pair[medianQuantile * 2]
+            guard mid.isFinite else { continue }
+            var pts: [(x: Float, v: Float)] = []
             for k in 0..<count {
-                let x = pair[offset + k * 2], v = pair[offset + k * 2 + 1]
-                guard x.isFinite, v.isFinite else { continue }
-                for i in 0..<nodes {
-                    let d = abs(x0 + Float(i) * step - x)
-                    guard d < window else { continue }
-                    let w = 1 - d / window
-                    sum[i] += v * w; wsum[i] += w
-                }
+                let x = pair[offset + k * 2] - mid, v = pair[offset + k * 2 + 1]
+                if x.isFinite, v.isFinite, x >= lowestLearned { pts.append((x: x, v: v)) }
+            }
+            guard pts.count >= 2 else { continue }
+            pts.sort { $0.x < $1.x }
+            guard let lo = pts.first?.x, let hi = pts.last?.x else { continue }
+            var j = 0
+            for i in 0..<nodes {
+                let g = x0 + Float(i) * step
+                guard g >= lo, g <= hi else { continue }
+                while j < pts.count - 2 && pts[j + 1].x < g { j += 1 }
+                let a = pts[j], b = pts[j + 1]
+                let f: Float = b.x - a.x > 1e-5 ? (g - a.x) / (b.x - a.x) : 0
+                perNode[i].append(a.v + (b.v - a.v) * min(max(f, 0), 1))
             }
         }
         var out = [Float](repeating: .nan, count: nodes)
-        for i in 0..<nodes where wsum[i] > 0.5 { out[i] = sum[i] / wsum[i] }
+        for i in 0..<nodes where perNode[i].count >= minPairsPerNode {
+            let v = perNode[i].sorted()
+            let n = v.count
+            out[i] = n % 2 == 1 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2
+        }
         guard let first = out.firstIndex(where: { $0.isFinite }), let last = out.lastIndex(where: { $0.isFinite }) else {
             return [Float](repeating: neutral, count: nodes)
         }
@@ -275,7 +333,7 @@ final class ProRAWTranslation {
             for k in (i + 1)..<j { out[k] = out[i] + (out[j] - out[i]) * Float(k - i) / Float(j - i) }
             i = j
         }
-        for _ in 0..<2 {
+        for _ in 0..<3 {
             var s = out
             for k in 1..<(nodes - 1) { s[k] = 0.25 * out[k - 1] + 0.5 * out[k] + 0.25 * out[k + 1] }
             out = s
@@ -295,7 +353,7 @@ final class ProRAWTranslation {
         var urls: [URL] = []
         let (lines, hasPairs): ([String], Bool) = lock.withLock {
             var l = ["Apparat ProRAW → sensor RAW match", "Pairs: \(pairs.count)", "iOS: \(UIDevice.current.systemVersion)", "",
-                     "log2 Y (1.0 = 0) · stops added · colour amount"]
+                     "stops from midtone · stops added · colour amount"]
             for i in 0..<Self.nodes {
                 l.append(String(format: "%+.2f\t%+.3f\t%.3f", Double(Self.x0 + Float(i) * Self.step), Double(delta[i]), Double(chroma[i])))
             }

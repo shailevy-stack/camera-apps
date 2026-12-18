@@ -145,6 +145,9 @@ enum RawDeveloper {
             anchorEV = anchorExposure(raw, target: target, crop: c, native: native)
         }
 
+        // ProRAW translation: the photo's own midtone, on a small develop at the anchored exposure.
+        let proMid = ProRAWTranslation.midtone(raw: raw, framed: { crop($0, by: c) })
+
         if thumbnailOnly {   // RAW only: just a screen-size preview with the look
             raw.scaleFactor = Float(min(1, 1600 * c / max(native.width, native.height)))
         } else if croppedMP > options.heicMegapixels * 1.05 {
@@ -154,7 +157,7 @@ enum RawDeveloper {
         guard let developed = raw.outputImage else { return nil }   // already upright
         let untranslated = crop(developed, by: c)
         // ProRAW: translated towards the sensor-RAW develop the looks are built on (ProRAWTranslation).
-        let cropped = ProRAWTranslation.apply(untranslated, raw: raw)
+        let cropped = ProRAWTranslation.apply(untranslated, raw: raw, midtone: proMid)
         // Plain develop (for calibrating the viewfinder), and the photo with the look applied.
         var base = rollOffHighlights(cropped)
         if options.recoverHighlights { base = recoverHighlights(base) }

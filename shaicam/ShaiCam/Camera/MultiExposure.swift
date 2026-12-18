@@ -171,7 +171,8 @@ extension RawDeveloper {
         for raw in raws {
             raw.exposure = ev
             raw.scaleFactor = scale
-            if let img = raw.outputImage { images.append(centreCrop(ProRAWTranslation.apply(img, raw: raw), by: c)) }
+            let mid = ProRAWTranslation.midtone(raw: raw, framed: { centreCrop($0, by: c) })
+            if let img = raw.outputImage { images.append(centreCrop(ProRAWTranslation.apply(img, raw: raw, midtone: mid), by: c)) }
         }
         guard images.count >= 2, let merged = merge(images, blend: blend) else { return nil }
 
@@ -358,8 +359,9 @@ extension RawDeveloper {
             let mp = firstFrame.options.heicMegapixels
             raw.exposure = ev
             raw.scaleFactor = croppedMP > mp * 1.05 ? Float(sqrt(mp / croppedMP)) : 1
+            let mid = ProRAWTranslation.midtone(raw: raw, framed: { centreCrop($0, by: c) })
             guard let out = raw.outputImage else { continue }
-            var img = toOrigin(centreCrop(ProRAWTranslation.apply(out, raw: raw), by: c))
+            var img = toOrigin(centreCrop(ProRAWTranslation.apply(out, raw: raw, midtone: mid), by: c))
             if o.mirror {
                 img = img.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -img.extent.width, y: 0))
                 img = toOrigin(img)
