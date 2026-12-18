@@ -739,8 +739,8 @@ final class EditSource {
     let noise: EditPipeline.NoiseContext
     /// Processed photos: the decoded image (linear, upright), at preview size when asked.
     private let processed: CIImage?
-    /// ProRAW: log2 of the develop's median luminance, for the ProRAW translation (measured once).
-    private var proMidtone: Float?
+    /// ProRAW: log2 of the develop's median luminance at an as-shot exposure, for the ProRAW translation.
+    private var proMidtone: (ev: Float, mid: Float)?
     var isRaw: Bool { raw != nil }
 
     /// White point a processed photo is taken to be balanced to.
@@ -802,11 +802,17 @@ final class EditSource {
             if raw.neutralTint != tint { raw.neutralTint = tint }
             EditPipeline.setSourceDetail(raw, r)
             EditPipeline.setSourceNoise(raw, r)
+            // ProRAW: translated towards the sensor-RAW develop, around this photo's midtone at its as-shot
+            // exposure. Measured BEFORE taking the output image (2026-12-18 fix): measuring renders the RAW
+            // small, and an image taken before that came out with Smart HDR's map from the small render
+            // (frames 2–5 stops too dark in high-contrast scenes). Same order as the exposure anchor.
+            let translate = raw.isLocalToneMapSupported && ProRAWTranslation.shared.active
+            if translate, proMidtone?.ev != ev {
+                proMidtone = ProRAWTranslation.midtone(raw: raw).map { (ev: ev, mid: $0) }
+            }
             guard let out = raw.outputImage else { return nil }
-            // ProRAW: translated towards the sensor-RAW develop, around this photo's midtone (measured once).
-            guard raw.isLocalToneMapSupported, ProRAWTranslation.shared.active else { return out }
-            if proMidtone == nil { proMidtone = ProRAWTranslation.midtone(raw: raw) }
-            return ProRAWTranslation.apply(out, raw: raw, midtone: proMidtone)
+            guard translate, let mid = proMidtone?.mid else { return out }
+            return ProRAWTranslation.apply(out, raw: raw, midtone: mid)
         }
         guard let img = processed else { return nil }
         guard r.hasWhiteBalance else { return img }
