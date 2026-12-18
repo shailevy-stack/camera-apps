@@ -20,6 +20,9 @@ final class PreviewMatcher {
     static let quantiles = 33
     private static let decay: Float = 0.85
     private static let version = "v12"  // v12: Smart HDR on by default; learns shape and colour, not brightness
+    /// ProRAW only: v13 = Smart HDR off by default (2026-12-18), so ProRAW's viewfinder relearns
+    /// from the new develop; sensor RAW keeps what it has learned.
+    private static func fileVersion(for key: String) -> String { key.contains("-proraw-") ? "v13" : version }
 
     let key: String
     private(set) var shots: Int
@@ -34,7 +37,7 @@ final class PreviewMatcher {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PreviewMatch", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        url = dir.appendingPathComponent("\(key)-\(Self.version).bin")
+        url = dir.appendingPathComponent("\(key)-\(Self.fileVersion(for: key)).bin")
         preview = [Float](repeating: 0, count: 3 * Self.quantiles)
         target = preview
         shots = 0
