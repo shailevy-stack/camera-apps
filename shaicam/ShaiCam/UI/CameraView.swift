@@ -434,7 +434,35 @@ private struct TopBar: View {
     private func fits(_ s: HeicSize) -> Bool { s.megapixels <= heicSourceMP * 1.05 }
 
     var body: some View {
-        HStack(spacing: 12) {
+        // Full layout where it fits; on narrow screens (Display Zoom "Larger Text", mini: 320 pt) a
+        // tighter one whose labels may shrink, so the bar can never get wider than the screen. A bar
+        // wider than the screen widened the whole camera screen and cut it off on both sides.
+        ViewThatFits(in: .horizontal) {
+            bar(compact: false)
+            bar(compact: true)
+        }
+        .frame(height: 44)
+        .sheet(item: $exportItems) { items in
+            ShareSheet(items: items.urls).ignoresSafeArea()
+        }
+    }
+
+    /// One top-bar label: one line, always (it broke letter by letter once). Full layout: its own size;
+    /// compact: shrinks a little before it would truncate, never pushes the bar wider.
+    @ViewBuilder
+    private func barLabel(_ text: Text, compact: Bool) -> some View {
+        if compact {
+            text.lineLimit(1).minimumScaleFactor(0.7).layoutPriority(1).frame(height: 44)
+        } else {
+            text.lineLimit(1).fixedSize().frame(height: 44)
+        }
+    }
+
+    @ViewBuilder
+    private func bar(compact: Bool) -> some View {
+        let gap: CGFloat = compact ? 8 : 12
+        let iconWidth: CGFloat = compact ? 38 : 44
+        HStack(spacing: 0) {
             Menu {
                 Picker("Source", selection: $camera.rawMode) {
                     if camera.proRAWSupported {
@@ -445,12 +473,10 @@ private struct TopBar: View {
             } label: {
                 // The source only: ProRAW or Sensor RAW (HEIC when this camera has no RAW); sizes are in
                 // the menu and flash up on a lens change. A multiple exposure is baked into the HEIC.
-                Text(camera.multiCount > 1 ? "MULTI" : kindName(shotKind))
+                barLabel(Text(camera.multiCount > 1 ? "MULTI" : kindName(shotKind))
                     .font(.system(size: 11, weight: .semibold)).tracking(1.5)
-                    .foregroundStyle(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.text)
-                    .lineLimit(1)
-                    .fixedSize()                   // one line, always (narrow screens: Display Zoom, mini)
-                    .frame(height: 44)
+                    .foregroundColor(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.text),
+                    compact: compact)
             } primaryAction: {
                 // A tap toggles ProRAW / Sensor RAW (Shai, 2026-12-14); a long press opens the menu.
                 guard camera.proRAWSupported else { return }
@@ -459,6 +485,7 @@ private struct TopBar: View {
             .guideAnchor("source")
 
             Rectangle().fill(Theme.border).frame(width: 1, height: 12)
+                .padding(.horizontal, gap)
 
             Menu {
                 Picker("Save", selection: $camera.saveMode) {
@@ -487,15 +514,13 @@ private struct TopBar: View {
                 }
             } label: {
                 // What really gets saved: no RAW on this camera (or MULTI) means HEIC only.
-                Text(camera.multiCount > 1 || shotKind == .heic ? "HEIC ONLY" : camera.saveMode.rawValue.uppercased())
+                barLabel(Text(camera.multiCount > 1 || shotKind == .heic ? "HEIC ONLY" : camera.saveMode.rawValue.uppercased())
                     .font(.system(size: 11)).tracking(0.9)
-                    .foregroundStyle(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.secondary)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .frame(height: 44)
+                    .foregroundColor(camera.multiCount > 1 || shotKind == .heic ? Theme.accent : Theme.secondary),
+                    compact: compact)
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: compact ? 4 : 16)
 
             // DISPLAY (Shai, 2026-12-15): steps through grid · level · clear · info only.
             let display = DisplayMode(rawValue: displayRaw) ?? .grid
@@ -511,17 +536,19 @@ private struct TopBar: View {
                         }
                     }
                     .foregroundStyle(Color(hex: 0xBDBDBD))
-                    .frame(width: 44, height: 44)
+                    .frame(width: iconWidth, height: 44)
             }
             .accessibilityLabel(display.label)
+            .padding(.trailing, compact ? 0 : 12)
 
             Button { camera.toggleFront() } label: {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 16, weight: .light))
                     .foregroundStyle(camera.isFront ? Theme.accent : Color(hex: 0xBDBDBD))
-                    .frame(width: 44, height: 44)
+                    .frame(width: iconWidth, height: 44)
             }
             .accessibilityLabel(camera.isFront ? "Switch to back camera" : "Switch to selfie camera")
+            .padding(.trailing, compact ? 0 : 12)
 
             Menu {
                 Button { showGuide = true } label: {
@@ -569,16 +596,12 @@ private struct TopBar: View {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 16, weight: .light))
                     .foregroundStyle(Color(hex: 0xBDBDBD))
-                    .frame(width: 44, height: 44)
+                    .frame(width: iconWidth, height: 44)
             }
             .accessibilityLabel("Settings")
         }
-        .padding(.leading, 18)
-        .padding(.trailing, 8)
-        .frame(height: 44)
-        .sheet(item: $exportItems) { items in
-            ShareSheet(items: items.urls).ignoresSafeArea()
-        }
+        .padding(.leading, compact ? 12 : 18)
+        .padding(.trailing, compact ? 2 : 8)
     }
 }
 
@@ -807,13 +830,8 @@ private struct ParamDial: View {
                 Text(camera.valueLabel(param))
                     .font(.system(size: 22, weight: .light).monospacedDigit())
                     .foregroundStyle(Theme.text)
-                HStack(alignment: .top, spacing: 5) {
-                    ForEach(0..<33, id: \.self) { i in
-                        Rectangle()
-                            .fill(i == 16 ? Theme.accent : (i % 4 == 0 ? Color(hex: 0x6A6A6A) : Color(hex: 0x3A3A3A)))
-                            .frame(width: 1, height: i == 16 ? 14 : (i % 4 == 0 ? 9 : 5))
-                    }
-                }
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                DialTicks()
             }
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
@@ -834,6 +852,29 @@ private struct ParamDial: View {
             .foregroundStyle(Theme.secondary)
         }
         .padding(.horizontal, 12)
+    }
+}
+
+/// The dial's scale: 33 ticks, 6 pt apart where there's room (193 pt), closer on narrow screens, so the
+/// dial never gets wider than the screen (it was 363 pt wide in all: cut off at 320 pt, Display Zoom).
+private struct DialTicks: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let count = 33
+            let gaps = CGFloat(count - 1)
+            let pitch: CGFloat = min(6, (size.width - 1) / gaps)
+            let x0: CGFloat = ((size.width - pitch * gaps) / 2).rounded()
+            for i in 0..<count {
+                let centre = i == 16
+                let major = i % 4 == 0
+                let h: CGFloat = centre ? 14 : (major ? 9 : 5)
+                let x: CGFloat = x0 + (CGFloat(i) * pitch).rounded()
+                let colour: Color = centre ? Theme.accent : (major ? Color(hex: 0x6A6A6A) : Color(hex: 0x3A3A3A))
+                ctx.fill(Path(CGRect(x: x, y: 0, width: 1, height: h)), with: .color(colour))
+            }
+        }
+        .frame(minWidth: 0, idealWidth: 193, maxWidth: 193)
+        .frame(height: 14)
     }
 }
 
