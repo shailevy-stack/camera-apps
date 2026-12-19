@@ -880,6 +880,12 @@ final class ProcessEngine: ObservableObject {
     // detailQueue-confined: the full-resolution source (opened on the first zoom) and its LUT.
     private var fullSource: EditSource?
     private var detailApplier: LUTApplier?
+    /// The zoom render's own context, without cached intermediates (Shai, 2026-12-19: a ProRAW photo
+    /// turned very bright after zooming and stayed so until SMART HDR moved). The full-size RAW and the
+    /// preview's RAW are the same file with the same settings, so in the preview's caching context the
+    /// full-size render's Smart HDR map could be cached and then reused by the preview, at the wrong
+    /// size. Separate contexts can't share a cache.
+    private lazy var detailContext = CIContext(mtlDevice: renderer.device, options: [.cacheIntermediates: false])
 
     func load(asset: PHAsset, completion: @escaping () -> Void) {
         let resources = PHAssetResource.assetResources(for: asset)
@@ -1018,7 +1024,7 @@ final class ProcessEngine: ObservableObject {
             var img = out.cropped(to: region.pixels)
             let k = min(1, maxPixels / region.pixels.width)
             if k < 1 { img = img.transformed(by: CGAffineTransform(scaleX: k, y: k)) }
-            guard let cg = self.renderer.context.createCGImage(img, from: img.extent.integral, format: .RGBA8,
+            guard let cg = self.detailContext.createCGImage(img, from: img.extent.integral, format: .RGBA8,
                                                                  colorSpace: CGColorSpace(name: CGColorSpace.displayP3))
             else { return }
             DispatchQueue.main.async {
