@@ -1,0 +1,38 @@
+name: Lab
+options:
+  bundleIdPrefix: ws.shai
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: "6WF3NGGX23"
+targets:
+  Lab:
+    type: application
+    platform: iOS
+    sources:
+      - path: Lab
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ws.shai.lab
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+    info:
+      path: Lab/Info.plist
+      properties:
+        CFBundleDisplayName: Apparat Lab
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: Apparat Lab measures the camera with brackets of a grey card or colour chart.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true

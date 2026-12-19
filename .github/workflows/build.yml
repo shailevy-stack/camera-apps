@@ -11,6 +11,7 @@ on:
       bundle:  { required: true, type: string }   # ws.shai.cam / ws.shai.errorcam
       upload:  { required: false, type: boolean, default: true }
       runner:  { required: false, type: string, default: xcode-27 }   # cloud Mac image (xcode-27 = Xcode 27, iOS 27 SDK)
+      external: { required: false, type: boolean, default: true }     # hand the build to the external Testers group (not for the Lab)
     secrets:
       ASC_KEY_ID:    { required: true }
       ASC_ISSUER_ID: { required: true }
@@ -157,7 +158,7 @@ jobs:
   # external group "Testers" (public link) and submit it to Beta App Review if it needs one.
   testers:
     needs: testflight
-    if: ${{ inputs.upload }}
+    if: ${{ inputs.upload && inputs.external }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:

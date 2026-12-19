@@ -1,0 +1,31 @@
+# Pushing a change inside lab/ builds Apparat Lab and sends it to TestFlight (internal testing only).
+# Also runs from the Actions tab ("Run workflow"); untick "upload" for a compile check only.
+name: Apparat Lab → TestFlight
+on:
+  push:
+    branches: [main]
+    paths: ['lab/**', '.github/workflows/**', '!lab/**/*.md', '!lab/*.command']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to TestFlight
+        type: boolean
+        default: true
+      runner:
+        description: Cloud Mac image
+        type: string
+        default: xcode-27
+concurrency:
+  group: lab
+  cancel-in-progress: true
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      folder: lab
+      project: Lab
+      bundle: ws.shai.lab
+      upload: ${{ github.event_name == 'push' || inputs.upload }}
+      runner: ${{ inputs.runner || 'xcode-27' }}
+      external: false      # internal TestFlight only, never to the Testers group
+    secrets: inherit
