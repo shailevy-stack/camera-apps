@@ -99,7 +99,8 @@ final class ProRAWTranslation {
         guard raw.isLocalToneMapSupported, shared.active else { return nil }
         let keep = raw.scaleFactor
         let native = raw.nativeSize
-        raw.scaleFactor = Float(min(1, 320 / max(native.width, native.height, 1)))
+        // 1,400 px (was 320 until 2026-12-19): a much smaller develop renders Smart HDR differently.
+        raw.scaleFactor = Float(min(1, RawDeveloper.measureSide / max(native.width, native.height, 1)))
         defer { raw.scaleFactor = keep }
         guard let img = raw.outputImage else { return nil }
         return midtone(of: framed(img))

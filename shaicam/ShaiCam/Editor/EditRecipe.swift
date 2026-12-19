@@ -71,6 +71,10 @@ struct EditRecipe: Codable, Equatable {
     // here, so the RAW opens looking like the photo that was taken. Never part of a preset.
     var baseExposure: Double = 0               // stops
     var baseHighlights: Double = 0             // added to Highlights
+    /// The as-shot exposure was measured on a 1,400 px develop (2026-12-19). Older ProRAW shots measured it
+    /// on a 256 px one, where Smart HDR renders differently (high-contrast scenes up to stops darker), so
+    /// their base exposure is corrected when they're developed (`EditSource.developed`).
+    var anchorV2: Bool = false
 
     static let neutral = EditRecipe()
 
@@ -85,6 +89,7 @@ struct EditRecipe: Codable, Equatable {
         a.lookName = nil
         a.baseExposure = 0
         a.baseHighlights = 0
+        a.anchorV2 = false
         return a == .neutral
     }
 
@@ -96,6 +101,7 @@ struct EditRecipe: Codable, Equatable {
         var r = EditRecipe()
         r.baseExposure = baseExposure
         r.baseHighlights = baseHighlights
+        r.anchorV2 = anchorV2
         return r
     }
 
@@ -148,6 +154,7 @@ struct EditRecipe: Codable, Equatable {
         r.straighten = 0
         r.baseExposure = 0
         r.baseHighlights = 0
+        r.anchorV2 = false
         r.noiseReduction = nil
         r.colorNoiseReduction = nil
         return r
@@ -235,6 +242,7 @@ extension EditRecipe {
         rotation = v(.rotation, d.rotation)
         baseExposure = v(.baseExposure, d.baseExposure)
         baseHighlights = v(.baseHighlights, d.baseHighlights)
+        anchorV2 = v(.anchorV2, false)
         mirrored = v(.mirrored, d.mirrored)
         straighten = v(.straighten, d.straighten)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)) ?? nil

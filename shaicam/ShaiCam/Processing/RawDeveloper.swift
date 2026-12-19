@@ -177,7 +177,10 @@ enum RawDeveloper {
     @discardableResult
     private static func anchorExposure(_ raw: CIRAWFilter, target: Float, crop c: CGFloat, native: CGSize) -> Float {
         let longSide = max(native.width, native.height) / c
-        raw.scaleFactor = Float(min(1, 256 / max(longSide, 1)))
+        // Measured on a develop of about the editor's size (1,400 px). On ProRAW a much smaller develop
+        // (256 px until 2026-12-19) renders Smart HDR differently — in high-contrast scenes stops darker —
+        // so the anchor lifted the photo and it came out overexposed (Shai's Cube shot).
+        raw.scaleFactor = Float(min(1, measureSide / max(longSide, 1)))
         var ev: Float = 0
         for _ in 0..<2 {
             raw.exposure = ev
@@ -191,6 +194,29 @@ enum RawDeveloper {
         raw.exposure = ev
         raw.scaleFactor = 1
         return ev
+    }
+
+    /// Long side of the develops the exposure is measured on (ProRAW's Smart HDR behaves like the full
+    /// photo from about this size; the editor shows 1,400 px).
+    static let measureSide: CGFloat = 1400
+
+    /// ProRAW shots anchored before 2026-12-19 (on a 256 px develop): how many stops their base exposure is
+    /// too bright — the 256 px develop's midtone against the 1,400 px one's, both at `ev`. 0 for sensor RAW.
+    static func oldAnchorDrift(_ raw: CIRAWFilter, ev: Float) -> Float {
+        guard raw.isLocalToneMapSupported else { return 0 }
+        let keepScale = raw.scaleFactor, keepEV = raw.exposure
+        defer { raw.scaleFactor = keepScale; raw.exposure = keepEV }
+        let native = raw.nativeSize
+        let longSide = max(native.width, native.height, 1)
+        raw.exposure = ev
+        func mid(_ side: CGFloat) -> Float? {
+            raw.scaleFactor = Float(min(1, side / longSide))
+            guard let img = raw.outputImage, let s = MatchSampler.sample(img) else { return nil }
+            return MatchSampler.midtone(s)
+        }
+        // The 1,400 px develop last, so the image taken next comes from that state (2026-12-18 lesson).
+        guard let small = mid(256), let big = mid(measureSide), small > 0.005, big > 0.005 else { return 0 }
+        return log2(srgbToLinear(big) / srgbToLinear(small)).clamped(to: -3...3)   // > 0: was lifted too far
     }
 
     private static func srgbToLinear(_ v: Float) -> Float {

@@ -741,6 +741,8 @@ final class EditSource {
     private let processed: CIImage?
     /// ProRAW: log2 of the develop's median luminance at an as-shot exposure, for the ProRAW translation.
     private var proMidtone: (ev: Float, mid: Float)?
+    /// Old ProRAW shots: the stored base exposure and its correction (`RawDeveloper.oldAnchorDrift`).
+    private var anchorFix: (base: Float, fix: Float)?
     var isRaw: Bool { raw != nil }
 
     /// White point a processed photo is taken to be balanced to.
@@ -795,7 +797,12 @@ final class EditSource {
         if let raw {
             let wb = r.effectiveWB(asShotTemp: Double(asShot.temperature), asShotTint: Double(asShot.tint))
             raw.extendedDynamicRangeAmount = 1
-            let ev = Float(r.baseExposure)                               // the camera's exposure anchor
+            var ev = Float(r.baseExposure)                               // the camera's exposure anchor
+            // Shots anchored before 2026-12-19 on ProRAW: take back the lift the 256 px measurement added.
+            if !r.anchorV2, r.baseExposure != 0, raw.isLocalToneMapSupported {
+                if anchorFix?.base != ev { anchorFix = (ev, RawDeveloper.oldAnchorDrift(raw, ev: ev)) }
+                ev = (ev - (anchorFix?.fix ?? 0)).clamped(to: -3...3)
+            }
             if raw.exposure != ev { raw.exposure = ev }
             let temp = Float(wb.temp), tint = Float(wb.tint)
             if raw.neutralTemperature != temp { raw.neutralTemperature = temp }
