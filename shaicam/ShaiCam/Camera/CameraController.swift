@@ -1494,7 +1494,6 @@ final class CameraController: NSObject, ObservableObject {
                     var saved = recipe
                     let preview = out?.preview
                     saved.baseExposure = out?.anchorEV ?? 0
-                    saved.anchorV2 = true                       // measured on the 1,400 px develop
                     saved.baseHighlights = out?.recoveredHighlights == true ? RawDeveloper.recoveryHighlights : 0
                     if zoom > 1.001 {
                         let f = Double(1 / zoom)

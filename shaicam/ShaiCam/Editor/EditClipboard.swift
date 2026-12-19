@@ -36,7 +36,6 @@ final class EditClipboard: ObservableObject {
         r.straighten = target.straighten
         r.baseExposure = target.baseExposure
         r.baseHighlights = target.baseHighlights
-        r.anchorV2 = target.anchorV2
         r.noiseReduction = target.noiseReduction
         r.colorNoiseReduction = target.colorNoiseReduction
         return r

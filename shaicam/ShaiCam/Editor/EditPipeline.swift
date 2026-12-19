@@ -741,8 +741,6 @@ final class EditSource {
     private let processed: CIImage?
     /// ProRAW: log2 of the develop's median luminance at an as-shot exposure, for the ProRAW translation.
     private var proMidtone: (ev: Float, mid: Float)?
-    /// Old ProRAW shots: the stored base exposure and its correction (`RawDeveloper.oldAnchorDrift`).
-    private var anchorFix: (base: Float, fix: Float)?
     var isRaw: Bool { raw != nil }
 
     /// White point a processed photo is taken to be balanced to.
@@ -797,12 +795,7 @@ final class EditSource {
         if let raw {
             let wb = r.effectiveWB(asShotTemp: Double(asShot.temperature), asShotTint: Double(asShot.tint))
             raw.extendedDynamicRangeAmount = 1
-            var ev = Float(r.baseExposure)                               // the camera's exposure anchor
-            // Shots anchored before 2026-12-19 on ProRAW: take back the lift the 256 px measurement added.
-            if !r.anchorV2, r.baseExposure != 0, raw.isLocalToneMapSupported {
-                if anchorFix?.base != ev { anchorFix = (ev, RawDeveloper.oldAnchorDrift(raw, ev: ev)) }
-                ev = (ev - (anchorFix?.fix ?? 0)).clamped(to: -3...3)
-            }
+            let ev = Float(r.baseExposure)                               // the camera's exposure anchor
             if raw.exposure != ev { raw.exposure = ev }
             let temp = Float(wb.temp), tint = Float(wb.tint)
             if raw.neutralTemperature != temp { raw.neutralTemperature = temp }
@@ -876,6 +869,8 @@ final class ProcessEngine: ObservableObject {
     private var lastTilePush = Date.distantPast
     private var pending: (EditRecipe, Grade?)?
     private var rendering = false
+    /// The first develop of an opened RAW is logged (Debug › match-log.txt).
+    private var openLogged = false
 
     // Zoom: the visible part rendered sharp from the full-resolution photo.
     /// Main thread.
@@ -983,6 +978,13 @@ final class ProcessEngine: ObservableObject {
                 pending = nil
                 let r = job.0
                 guard let source, let developed = source.developed(r) else { break }
+                if !openLogged, let raw = source.raw {
+                    openLogged = true
+                    let mid = MatchSampler.sample(developed).flatMap(MatchSampler.midtone) ?? -1
+                    MatchDebug.log(String(format: "process open %@ · as-shot exposure %+.2f · exposure %+.2f · smart HDR %.0f · develop mid %.3f",
+                                          raw.isLocalToneMapSupported ? "ProRAW" : "RAW", r.baseExposure, r.exposure,
+                                          r.smartHDR * 100, mid))
+                }
                 if r.asShotOnly != lastRecipe.asShotOnly { originalImage = nil }
                 let p = peak * Float(pow(2, r.baseExposure))      // peak was measured at the RAW's own exposure
                 let before = EditPipeline.process(developed, r, applier: nil, peak: p, stopBeforeProfile: true,

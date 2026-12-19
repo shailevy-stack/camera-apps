@@ -172,52 +172,56 @@ enum RawDeveloper {
         return out
     }
 
-    /// Two quick low-res passes: measure the developed midtone and set `raw.exposure`
-    /// so it matches the live frame's midtone.
+    /// Set `raw.exposure` so the develop's midtone matches the live frame's (Shai, 2026-12-19 rework).
+    /// Up to four measured steps. Each step is sized by how much the previous one really moved the
+    /// midtone: on ProRAW, Smart HDR's local tone map pulls a raised exposure partly back, so a plain
+    /// "add the gap" kept pushing (14:08 Cube shot: two stops over). The exposure finally used is always
+    /// one that was measured — the closest to the target — never an extrapolation. Logged per shot.
     @discardableResult
     private static func anchorExposure(_ raw: CIRAWFilter, target: Float, crop c: CGFloat, native: CGSize) -> Float {
         let longSide = max(native.width, native.height) / c
-        // Measured on a develop of about the editor's size (1,400 px). On ProRAW a much smaller develop
-        // (256 px until 2026-12-19) renders Smart HDR differently — in high-contrast scenes stops darker —
-        // so the anchor lifted the photo and it came out overexposed (Shai's Cube shot).
+        // Measured on a develop of about the editor's size (1,400 px): ProRAW's Smart HDR renders a much
+        // smaller develop differently.
         raw.scaleFactor = Float(min(1, measureSide / max(longSide, 1)))
+        defer { raw.scaleFactor = 1 }
+        let kind = raw.isLocalToneMapSupported ? "ProRAW" : "RAW"
+        let goal = log2(max(srgbToLinear(target), 1e-5))
+        var tried: [(ev: Float, err: Float)] = []          // err: stops still missing (+ = too dark)
+        var line = String(format: "anchor %@ target %.3f:", kind, target)
         var ev: Float = 0
-        for _ in 0..<2 {
+        for _ in 0..<4 {
             raw.exposure = ev
             guard let img = raw.outputImage,
                   let sample = MatchSampler.sample(crop(img, by: c)),
-                  let mid = MatchSampler.midtone(sample), mid > 0.005 else { raw.exposure = 0; raw.scaleFactor = 1; return 0 }
-            let step = log2(srgbToLinear(target) / srgbToLinear(mid))
-            ev = (ev + step).clamped(to: -3...3)
-            if abs(step) < 0.05 { break }
+                  let mid = MatchSampler.midtone(sample), mid > 0.005 else { break }
+            let err = goal - log2(srgbToLinear(mid))
+            tried.append((ev, err))
+            line += String(format: " ev %+.2f mid %.3f", ev, mid)
+            if abs(err) < 0.05 { break }
+            // How much the midtone moved per stop of exposure, from the last two steps (1 at first).
+            var slope: Float = 1
+            if tried.count >= 2 {
+                let p = tried[tried.count - 2], q = tried[tried.count - 1]
+                if abs(q.ev - p.ev) > 0.01 { slope = ((p.err - q.err) / (q.ev - p.ev)).clamped(to: 0.25...1.5) }
+            }
+            let next = (ev + (err / slope).clamped(to: -1.5...1.5)).clamped(to: -3...3)
+            if abs(next - ev) < 0.02 { break }               // at the limit: nothing more to try
+            ev = next
         }
-        raw.exposure = ev
-        raw.scaleFactor = 1
-        return ev
+        guard let best = tried.min(by: { abs($0.err) < abs($1.err) }) else {
+            raw.exposure = 0
+            MatchDebug.log(line + " · no reading, exposure 0")
+            return 0
+        }
+        raw.exposure = best.ev
+        MatchDebug.log(line + String(format: " → chose %+.2f (%@%.2f st left)", best.ev,
+                                     abs(best.err) < 0.15 ? "" : "NOT CONVERGED, ", best.err))
+        return best.ev
     }
 
     /// Long side of the develops the exposure is measured on (ProRAW's Smart HDR behaves like the full
     /// photo from about this size; the editor shows 1,400 px).
     static let measureSide: CGFloat = 1400
-
-    /// ProRAW shots anchored before 2026-12-19 (on a 256 px develop): how many stops their base exposure is
-    /// too bright — the 256 px develop's midtone against the 1,400 px one's, both at `ev`. 0 for sensor RAW.
-    static func oldAnchorDrift(_ raw: CIRAWFilter, ev: Float) -> Float {
-        guard raw.isLocalToneMapSupported else { return 0 }
-        let keepScale = raw.scaleFactor, keepEV = raw.exposure
-        defer { raw.scaleFactor = keepScale; raw.exposure = keepEV }
-        let native = raw.nativeSize
-        let longSide = max(native.width, native.height, 1)
-        raw.exposure = ev
-        func mid(_ side: CGFloat) -> Float? {
-            raw.scaleFactor = Float(min(1, side / longSide))
-            guard let img = raw.outputImage, let s = MatchSampler.sample(img) else { return nil }
-            return MatchSampler.midtone(s)
-        }
-        // The 1,400 px develop last, so the image taken next comes from that state (2026-12-18 lesson).
-        guard let small = mid(256), let big = mid(measureSide), small > 0.005, big > 0.005 else { return 0 }
-        return log2(srgbToLinear(big) / srgbToLinear(small)).clamped(to: -3...3)   // > 0: was lifted too far
-    }
 
     private static func srgbToLinear(_ v: Float) -> Float {
         v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
