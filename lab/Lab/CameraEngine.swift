@@ -22,6 +22,14 @@ final class CameraEngine: NSObject, ObservableObject {
     private let queue = DispatchQueue(label: "lab.session")
     private var device: AVCaptureDevice?
     private var inFlight: [Int64: RawDelegate] = [:]
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let videoQueue = DispatchQueue(label: "lab.video")
+    /// Live frames for the checks (upright, about 3 per second), called on the video queue.
+    var onFrame: ((CIImage) -> Void)?
+    var frameInterval: Double = 0.33
+    private var lastFrame: Double = 0
+    /// video queue: centre brightness of every frame while the flicker test runs.
+    private var flickerSamples: [Double]?
 
     @Published var status = "Starting the camera…"
     @Published var ready = false
@@ -54,6 +62,13 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         session.addInput(input)
         session.addOutput(photoOutput)
+        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
+        if session.canAddOutput(videoOutput) {
+            session.addOutput(videoOutput)
+            if let c = videoOutput.connection(with: .video), c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
+        }
         photoOutput.maxPhotoQualityPrioritization = .balanced
         if photoOutput.isZeroShutterLagSupported { photoOutput.isZeroShutterLagEnabled = false }
         if photoOutput.isResponsiveCaptureSupported { photoOutput.isResponsiveCaptureEnabled = false }
@@ -172,6 +187,28 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Flicker: a second of frames at 1/2000 s (fast enough to catch LED or fluorescent pulsing);
+    /// returns the frame-to-frame spread of the centre's brightness ÷ its mean. Exposure back to auto after.
+    func flickerTest() async -> Double? {
+        guard let d = device else { return nil }
+        let fast = 1.0 / 2000
+        let iso = min(max(d.iso * Float(d.exposureDuration.seconds / fast), d.activeFormat.minISO), d.activeFormat.maxISO)
+        do { try await setExposure(duration: fast, iso: iso) } catch { return nil }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        videoQueue.sync { flickerSamples = [] }
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        let samples: [Double] = videoQueue.sync { let s = flickerSamples ?? []; flickerSamples = nil; return s }
+        _ = try? await onQueue {
+            try d.lockForConfiguration()
+            if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+            d.unlockForConfiguration()
+        }
+        guard samples.count >= 10 else { return nil }
+        let m = samples.reduce(0, +) / Double(samples.count)
+        let v = samples.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(samples.count)
+        return m > 1 ? v.squareRoot() / m : nil
+    }
+
     private func onQueue<T>(_ work: @escaping () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
             queue.async {
@@ -195,5 +232,33 @@ private final class RawDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         if let e = error ?? self.error { done(.failure(e)); return }
         if let data { done(.success(data)) } else { done(.failure(LabError.noData)) }
+    }
+}
+
+extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if flickerSamples != nil, let m = Self.centreMean(pb) { flickerSamples?.append(m) }
+        let now = CACurrentMediaTime()
+        guard now - lastFrame >= frameInterval, let cb = onFrame else { return }
+        lastFrame = now
+        cb(CIImage(cvPixelBuffer: pb))
+    }
+
+    /// Mean green (0…255) of the centre 40 % of a BGRA frame, sampled sparsely.
+    private static func centreMean(_ pb: CVPixelBuffer) -> Double? {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), row = CVPixelBufferGetBytesPerRow(pb)
+        let p = base.assumingMemoryBound(to: UInt8.self)
+        var sum = 0, n = 0
+        var y = h * 3 / 10
+        while y < h * 7 / 10 {
+            var x = w * 3 / 10
+            while x < w * 7 / 10 { sum += Int(p[y * row + x * 4 + 1]); n += 1; x += 6 }
+            y += 6
+        }
+        return n > 0 ? Double(sum) / Double(n) : nil
     }
 }

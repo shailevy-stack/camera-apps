@@ -44,11 +44,13 @@ enum Measure {
 
     /// The centre patch (the square shown on screen: 20 % of the short side), developed one way.
     /// Linear, unclamped (Core Image's working space).
-    static func patch(_ data: Data, variant: Variant) -> Patch? {
+    /// A develop of a DNG, `longSide` pixels on its long side (same size → same geometry for every
+    /// frame of a format). Linear, unclamped.
+    static func develop(_ data: Data, variant: Variant, longSide: CGFloat = 1200) -> CIImage? {
         guard let raw = CIRAWFilter(imageData: data, identifierHint: nil) else { return nil }
         let native = raw.nativeSize
         guard native.width > 0, native.height > 0 else { return nil }
-        raw.scaleFactor = Float(min(1, 1200 / max(native.width, native.height)))
+        raw.scaleFactor = Float(min(1, longSide / max(native.width, native.height)))
         raw.extendedDynamicRangeAmount = 1
         switch variant {
         case .apparat:
@@ -63,7 +65,11 @@ enum Measure {
             raw.baselineExposure = 0
             raw.localToneMapAmount = 1
         }
-        guard let image = raw.outputImage else { return nil }
+        return raw.outputImage
+    }
+
+    static func patch(_ data: Data, variant: Variant) -> Patch? {
+        guard let image = develop(data, variant: variant) else { return nil }
         let e = image.extent
         let side = (min(e.width, e.height) * 0.2).rounded()
         let rect = CGRect(x: (e.midX - side / 2).rounded(), y: (e.midY - side / 2).rounded(), width: side, height: side)
@@ -123,6 +129,18 @@ enum Measure {
         return Fit(slope: slope, intercept: icept, range: (lo, hi), clip: clip, maxResidual: maxR)
     }
 
+    /// One plain sentence for the home screen and the top of the summary.
+    static func plain(_ frames: [Frame]) -> String? {
+        var parts: [String] = []
+        for fmt in ["sensor RAW", "ProRAW"] {
+            let fs = frames.filter { $0.format == fmt }
+            guard let f = fit(fs, variant: .flat) else { continue }
+            let clip = f.clip.map { String(format: ", leaves the line at %+.1f", $0) } ?? ""
+            parts.append(String(format: "%@ straight from %+.1f to %+.1f stops%@", fmt, f.range.lo, f.range.hi, clip))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     static func csv(_ frames: [Frame]) -> String {
         var lines = ["format,variant,ev_nominal,ev_actual,exposure_time,iso,R,G,B,Y,noise"]
         for f in frames {
@@ -137,7 +155,8 @@ enum Measure {
     }
 
     static func summary(_ frames: [Frame], phone: String, note: String) -> String {
-        var out = ["Apparat Lab · grey-card bracket", phone, note, ""]
+        var out = ["Apparat Lab · grey card · quick tone", phone, note, ""]
+        if let line = plain(frames) { out.insert(line, at: 1); out.insert("", at: 2) }
         let formats = ["sensor RAW", "ProRAW"]
         for fmt in formats {
             let fs = frames.filter { $0.format == fmt }
