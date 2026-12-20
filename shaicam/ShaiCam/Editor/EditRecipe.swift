@@ -46,9 +46,12 @@ struct EditRecipe: Codable, Equatable {
     /// about 1.2 stops lower than sensor RAW's, so a look landed differently on ProRAW. Raising it keeps the
     /// mid grey in place (EditSource) and only compresses: highlights down, shadows up — Apple's HDR look.
     var smartHDR: Double = 0                   // 0...1
-    /// ProRAW develop: 1 = flat, then sensor RAW's own curve (ProRAWBase, 2026-12-20); 0 = photos edited
-    /// before (Core Image's ProRAW default, with the ProRAW translation). Missing in older edits = 0.
-    var proRAWBase: Int = 1
+    /// The RAW develop the photo was shot with (Shai, 2026-12-20; missing in older edits = 0):
+    ///  0 = Core Image's defaults (ProRAW with the ProRAW translation);
+    ///  1 = ProRAW flat + the measured curve, sensor RAW still Core Image's default;
+    ///  2 = both formats the same: flat, Core Image's automatic black point off, one fixed black point,
+    ///      the measured curve (ProRAWBase).
+    var proRAWBase: Int = 2
     /// Smart HDR the photo was shot with (its exposure anchor was measured with it). Nil in older edits.
     var asShotSmartHDR: Double? = nil
     // Noise reduction — per photo (depends on its ISO), nil = automatic. Never part of a preset.

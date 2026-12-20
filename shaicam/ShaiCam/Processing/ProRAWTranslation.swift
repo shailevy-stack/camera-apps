@@ -75,10 +75,10 @@ final class ProRAWTranslation {
     /// The develop of a ProRAW file, translated towards the sensor-RAW develop. Anything else unchanged.
     /// `midtone`: log2 of the develop's median luminance, when the caller has it (else measured here).
     static func apply(_ image: CIImage, raw: CIRAWFilter, midtone: Float? = nil) -> CIImage {
-        guard raw.isLocalToneMapSupported else { return image }    // ProRAW only (sensor RAW has no Smart HDR map)
-        // From 2026-12-20 ProRAW is developed flat and given sensor RAW's curve (ProRAWBase); the
-        // translation only stays for photos edited before.
+        // From 2026-12-20 both formats are developed flat and given the black point and curve
+        // (ProRAWBase); the translation only stays for ProRAW photos edited before.
         if ProRAWBase.isFlat(raw) { return ProRAWBase.apply(image) }
+        guard raw.isLocalToneMapSupported else { return image }    // ProRAW only (sensor RAW has no Smart HDR map)
         return shared.translate(image, midtone: midtone)
     }
 

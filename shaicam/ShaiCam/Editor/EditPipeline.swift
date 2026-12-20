@@ -189,7 +189,7 @@ enum EditPipeline {
     // (ProRAWTranslation). All of it is deterministic, so preview, capture and export agree.
 
     /// Per-filter defaults, read before anything is changed.
-    private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float, ltm: Float, boost: Float, shadow: Float)] = [:]
+    private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float, ltm: Float, boost: Float, shadow: Float, bias: Float)] = [:]
     private static let detailLock = NSLock()
 
     /// Micro-detail boost at neutral (fraction of the engine's default) and at the bottom of the slider.
@@ -230,20 +230,22 @@ enum EditPipeline {
 
     static func setSourceDetail(_ raw: CIRAWFilter, _ r: EditRecipe) {
         let key = ObjectIdentifier(raw)
-        let d: (sharp: Float, detail: Float, ltm: Float, boost: Float, shadow: Float) = detailLock.withLock {
+        let d: (sharp: Float, detail: Float, ltm: Float, boost: Float, shadow: Float, bias: Float) = detailLock.withLock {
             if let d = detailDefaults[key] { return d }
-            let d = (raw.sharpnessAmount, raw.detailAmount, raw.localToneMapAmount, raw.boostAmount, raw.boostShadowAmount)
+            let d = (raw.sharpnessAmount, raw.detailAmount, raw.localToneMapAmount, raw.boostAmount, raw.boostShadowAmount, raw.shadowBias)
             detailDefaults[key] = d
             return d
         }
-        // ProRAW, from 2026-12-20: developed flat (no Core Image curve, no shadow boost); ProRAWBase then
-        // gives it sensor RAW's curve. Older edits keep Core Image's ProRAW default.
-        if raw.isLocalToneMapSupported {
-            let flat = r.proRAWBase >= 1
-            let b = flat ? 0 : d.boost, s = flat ? 0 : d.shadow
-            if raw.boostAmount != b { raw.boostAmount = b }
-            if raw.boostShadowAmount != s { raw.boostShadowAmount = s }
-        }
+        // Flat develop (2026-12-20): no Core Image curve, no shadow boost, no automatic black point
+        // (shadowBias: Core Image sets 5 on sensor RAW — a fixed 0.0049 off the linear data, which
+        // crushed dark shots: black −2.4 stops at −1.5 EV in Lab test 3; 0 on ProRAW). ProRAWBase then
+        // gives both one fixed black point and the measured curve. ProRAW since develop 1, sensor RAW
+        // since develop 2; older edits keep Core Image's defaults.
+        let flat = r.proRAWBase >= (raw.isLocalToneMapSupported ? 1 : 2)
+        let b = flat ? 0 : d.boost, s = flat ? 0 : d.shadow, sb = flat ? 0 : d.bias
+        if raw.boostAmount != b { raw.boostAmount = b }
+        if raw.boostShadowAmount != s { raw.boostShadowAmount = s }
+        if raw.shadowBias != sb { raw.shadowBias = sb }
         let n = Float(max(0, min(1, -r.sharpness / 0.25)))        // 0 at/above zero, 1 at the bottom
         if raw.isSharpnessSupported, raw.sharpnessAmount != 0 { raw.sharpnessAmount = 0 }
         if raw.isDetailSupported {
@@ -859,6 +861,10 @@ final class EditSource {
             // small develop and taken back off the exposure — BEFORE taking the output image (measuring
             // renders the RAW small; see the 2026-12-18 fix below).
             if ProRAWBase.isFlat(raw) {
+                guard raw.isLocalToneMapSupported else {        // sensor RAW: no Smart HDR
+                    guard let out = raw.outputImage else { return nil }
+                    return ProRAWBase.apply(out)
+                }
                 let s = Float(max(0, min(1, r.smartHDR))), s0 = Float(max(0, min(1, r.asShotSmartHDR ?? 0)))
                 if abs(s - s0) > 0.005 {
                     // One table per photo (2026-12-20: measuring at every 1 % made the slider lag and

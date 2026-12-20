@@ -1009,9 +1009,9 @@ final class CameraController: NSObject, ObservableObject {
         var recipe = recipe
         // New shots always take the 2026-12-20 ProRAW develop, even from a look saved before it; a look's
         // own Smart HDR from before (Apple's full amount, the old default) becomes off.
-        if recipe.proRAWBase == 0 {
-            recipe.proRAWBase = 1
-            if abs(recipe.smartHDR - 1) < 0.0001 { recipe.smartHDR = 0 }
+        if recipe.proRAWBase < EditRecipe.neutral.proRAWBase {
+            if recipe.proRAWBase == 0, abs(recipe.smartHDR - 1) < 0.0001 { recipe.smartHDR = 0 }
+            recipe.proRAWBase = EditRecipe.neutral.proRAWBase
         }
         recipe.asShotSmartHDR = nil
         look = recipe
