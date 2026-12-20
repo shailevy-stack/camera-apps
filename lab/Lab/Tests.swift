@@ -22,7 +22,7 @@ struct LabTest: Identifiable, Hashable {
                 target: .chart, light: "tungsten",
                 need: ["ColorChecker Classic", "Tripod", "One halogen or classic incandescent lamp, nothing else on"],
                 setup: ["Put the chart against something light (a white wall or paper), so its black edge stands out.",
-                        "Light it from one side at about 45°, so there is no glare on the patches.",
+                        "Light it from one side at about 45°, level with the middle of the chart, at least 1 m away (closer, the light falls off across the chart). No glare on the patches.",
                         "Phone on the tripod, square to the chart, about 60–80 cm away.",
                         "The chart fills about half the frame, not reaching the edges."],
                 avoid: ["LED or fluorescent light (it can flicker)", "Mixed light (lamp plus window)",
@@ -106,10 +106,23 @@ final class LiveChecker: ObservableObject {
                 let skew = max(abs(Double(top / max(bottom, 1)) - 1), abs(Double(left / max(right, 1)) - 1))
                 results["square"] = skew < 0.08 ? (true, "Square to the camera")
                                                 : (false, String(format: "Tilted (%.0f %%): turn the phone or chart until they face each other", skew * 100))
-                if let canon = Chart.canonical(image, fit: fit), let px = Chart.render(canon) {
-                    let ev = Chart.evenness(px, fit: fit)
-                    results["even"] = ev < 0.15 ? (true, String(format: "Even light (%.0f %%)", ev * 100))
-                                                : (false, String(format: "Uneven light or glare (%.0f %%): move the lamp further away or more to the side", ev * 100))
+                if let canon = Chart.canonical(image, fit: fit), let px = Chart.render(canon), let g = Chart.lightGradient(px, fit: fit) {
+                    let loss = 1 - pow(2, -(abs(g.gx) + abs(g.gy)))
+                    // Which side of the chart, as seen on screen, gets less light: the gradient in the
+                    // squared-up chart turned back into the picture (y up there, so + y = top).
+                    let ux = Double(fit.topRight.x - fit.topLeft.x), uy = Double(fit.topRight.y - fit.topLeft.y)
+                    let vx = Double(fit.bottomLeft.x - fit.topLeft.x), vy = Double(fit.bottomLeft.y - fit.topLeft.y)
+                    let lu = max(hypot(ux, uy), 1), lv = max(hypot(vx, vy), 1)
+                    let Gx = g.gx * ux / lu + g.gy * vx / lv, Gy = g.gx * uy / lu + g.gy * vy / lv
+                    let darker: String, brighter: String
+                    if abs(Gy) >= abs(Gx) { (darker, brighter) = Gy > 0 ? ("bottom", "top") : ("top", "bottom") }
+                    else { (darker, brighter) = Gx > 0 ? ("left", "right") : ("right", "left") }
+                    let advice = darker == "bottom" || darker == "top"
+                        ? "move the lamp further away, level with the middle of the chart"
+                        : "move the lamp further away, or more in front of the chart"
+                    results["even"] = loss < 0.2
+                        ? (true, String(format: "Even light (%.0f %% across the chart)", loss * 100))
+                        : (false, String(format: "The %@ of the chart gets %.0f %% less light than the %@: %@", darker, loss * 100, brighter, advice))
                 }
                 history.append(norm)
                 if history.count > 5 { history.removeFirst() }

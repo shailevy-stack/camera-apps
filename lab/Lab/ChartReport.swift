@@ -124,7 +124,7 @@ enum ChartReport {
         out.append(contentsOf: plain)
         out.append("")
         for (k, v) in evenness.sorted(by: { $0.key < $1.key }) {
-            out.append(String(format: "Light evenness across the chart (%@, black gaps): %.1f %%%@", k, v * 100, v > 0.15 ? "  ← uneven or glare" : ""))
+            out.append(String(format: "Light across the chart (%@, inside the patches): the darkest corner gets %.0f %% less light than the brightest%@", k, v * 100, v > 0.2 ? "  ← uneven: the tone results include this falloff" : ""))
         }
         out.append("")
 

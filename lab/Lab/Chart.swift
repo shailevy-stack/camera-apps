@@ -465,9 +465,37 @@ enum Chart {
         return PatchValues(rgb: fit.boxes.map { let m = px.mean($0); return (m.r, m.g, m.b) })
     }
 
-    /// Light evenness across the card from the black gaps (the same material everywhere): the spread
-    /// between the 10th and 90th percentile ÷ the median. Glare also shows here.
+    /// How the light changes across the chart, measured inside the patches (left third vs right third,
+    /// top third vs bottom third of each patch's centre; the median over the patches), in stops across
+    /// the chart's width (gx, + = brighter to the right) and height (gy, + = brighter towards the bottom
+    /// row), in the squared-up chart. 2026-12-20: replaces the black gaps, which light spilling over
+    /// from the bright patches made unreliable.
+    static func lightGradient(_ px: Pixels, fit: ChartFit) -> (gx: Double, gy: Double)? {
+        var gx: [Double] = [], gy: [Double] = []
+        for b in fit.boxes {
+            let w3 = b.width / 3, h3 = b.height / 3
+            let l = px.mean(CGRect(x: b.minX, y: b.minY, width: w3, height: b.height))
+            let r = px.mean(CGRect(x: b.maxX - w3, y: b.minY, width: w3, height: b.height))
+            let t = px.mean(CGRect(x: b.minX, y: b.minY, width: b.width, height: h3))
+            let d = px.mean(CGRect(x: b.minX, y: b.maxY - h3, width: b.width, height: h3))
+            func y(_ m: (r: Double, g: Double, b: Double, n: Int)) -> Double { 0.2126 * m.r + 0.7152 * m.g + 0.0722 * m.b }
+            guard y(l) > 0.01, y(r) > 0.01, y(t) > 0.01, y(d) > 0.01 else { continue }
+            gx.append(log2(y(r) / y(l)) / Double(b.width * 2 / 3 / CGFloat(px.w)))
+            gy.append(log2(y(d) / y(t)) / Double(b.height * 2 / 3 / CGFloat(px.h)))
+        }
+        guard gx.count >= 8 else { return nil }
+        gx.sort(); gy.sort()
+        return (gx[gx.count / 2], gy[gy.count / 2])
+    }
+
+    /// Light evenness: how much less light the darkest corner gets than the brightest (0 = even).
     static func evenness(_ px: Pixels, fit: ChartFit) -> Double {
+        guard let g = lightGradient(px, fit: fit) else { return 1 }
+        return 1 - pow(2, -(abs(g.gx) + abs(g.gy)))
+    }
+
+    /// Black gaps (kept for reference; not used: flare from the patches lifts them).
+    static func gapSpread(_ px: Pixels, fit: ChartFit) -> Double {
         let r = 4.0
         let vals = fit.gapPoints.map { p -> Double in
             let m = px.mean(CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
