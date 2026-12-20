@@ -36,6 +36,8 @@ final class EditClipboard: ObservableObject {
         r.straighten = target.straighten
         r.baseExposure = target.baseExposure
         r.baseHighlights = target.baseHighlights
+        r.proRAWBase = target.proRAWBase            // each photo keeps the develop it was shot with
+        r.asShotSmartHDR = target.asShotSmartHDR
         r.noiseReduction = target.noiseReduction
         r.colorNoiseReduction = target.colorNoiseReduction
         return r

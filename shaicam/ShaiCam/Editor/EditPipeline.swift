@@ -189,7 +189,7 @@ enum EditPipeline {
     // (ProRAWTranslation). All of it is deterministic, so preview, capture and export agree.
 
     /// Per-filter defaults, read before anything is changed.
-    private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float, ltm: Float)] = [:]
+    private static var detailDefaults: [ObjectIdentifier: (sharp: Float, detail: Float, ltm: Float, boost: Float, shadow: Float)] = [:]
     private static let detailLock = NSLock()
 
     /// Micro-detail boost at neutral (fraction of the engine's default) and at the bottom of the slider.
@@ -223,13 +223,26 @@ enum EditPipeline {
                                               Float(r.vignetteRoundness), Float(r.vignetteFeather)]) ?? image
     }
 
+    /// Core Image's own Smart HDR amount for this file (the slider's 100 %).
+    static func defaultLocalToneMap(_ raw: CIRAWFilter) -> Float {
+        detailLock.withLock { detailDefaults[ObjectIdentifier(raw)]?.ltm } ?? raw.localToneMapAmount
+    }
+
     static func setSourceDetail(_ raw: CIRAWFilter, _ r: EditRecipe) {
         let key = ObjectIdentifier(raw)
-        let d: (sharp: Float, detail: Float, ltm: Float) = detailLock.withLock {
+        let d: (sharp: Float, detail: Float, ltm: Float, boost: Float, shadow: Float) = detailLock.withLock {
             if let d = detailDefaults[key] { return d }
-            let d = (raw.sharpnessAmount, raw.detailAmount, raw.localToneMapAmount)
+            let d = (raw.sharpnessAmount, raw.detailAmount, raw.localToneMapAmount, raw.boostAmount, raw.boostShadowAmount)
             detailDefaults[key] = d
             return d
+        }
+        // ProRAW, from 2026-12-20: developed flat (no Core Image curve, no shadow boost); ProRAWBase then
+        // gives it sensor RAW's curve. Older edits keep Core Image's ProRAW default.
+        if raw.isLocalToneMapSupported {
+            let flat = r.proRAWBase >= 1
+            let b = flat ? 0 : d.boost, s = flat ? 0 : d.shadow
+            if raw.boostAmount != b { raw.boostAmount = b }
+            if raw.boostShadowAmount != s { raw.boostShadowAmount = s }
         }
         let n = Float(max(0, min(1, -r.sharpness / 0.25)))        // 0 at/above zero, 1 at the bottom
         if raw.isSharpnessSupported, raw.sharpnessAmount != 0 { raw.sharpnessAmount = 0 }
@@ -741,6 +754,27 @@ final class EditSource {
     private let processed: CIImage?
     /// ProRAW: log2 of the develop's median luminance at an as-shot exposure, for the ProRAW translation.
     private var proMidtone: (ev: Float, mid: Float)?
+    /// ProRAW, flat develop: exposure (stops) that keeps the mid grey in place, per Smart HDR amount (× 100).
+    private var smartHDRShift: [Float: Float] = [:]
+
+    /// How much Smart HDR at `s` lifts the mid grey compared with `s0` (stops to take off). Small develop,
+    /// filter settings put back afterwards.
+    private func measureSmartHDRShift(_ raw: CIRAWFilter, s: Float, s0: Float) -> Float {
+        let keepScale = raw.scaleFactor, keepLTM = raw.localToneMapAmount
+        let full = EditPipeline.defaultLocalToneMap(raw)
+        let native = raw.nativeSize
+        raw.scaleFactor = Float(min(1, 1000 / max(native.width, native.height, 1)))
+        defer { raw.scaleFactor = keepScale; raw.localToneMapAmount = keepLTM }
+        func mid(_ amount: Float) -> Float? {
+            raw.localToneMapAmount = full * amount
+            guard let img = raw.outputImage else { return nil }
+            return ProRAWTranslation.midtone(of: ProRAWBase.apply(img))
+        }
+        guard let a = mid(s0), let b = mid(s) else { return 0 }
+        let shift = max(-3, min(3, a - b))
+        MatchDebug.log(String(format: "smart HDR %.0f %% (shot %.0f %%): mid grey kept, exposure %+.2f", s * 100, s0 * 100, shift))
+        return shift
+    }
     var isRaw: Bool { raw != nil }
 
     /// White point a processed photo is taken to be balanced to.
@@ -802,6 +836,22 @@ final class EditSource {
             if raw.neutralTint != tint { raw.neutralTint = tint }
             EditPipeline.setSourceDetail(raw, r)
             EditPipeline.setSourceNoise(raw, r)
+            // ProRAW, flat develop (2026-12-20): sensor RAW's curve on top (ProRAWBase). Smart HDR above what
+            // the photo was shot with keeps the mid grey in place: its lift is measured once per amount on a
+            // small develop and taken back off the exposure — BEFORE taking the output image (measuring
+            // renders the RAW small; see the 2026-12-18 fix below).
+            if ProRAWBase.isFlat(raw) {
+                let s = Float(max(0, min(1, r.smartHDR))), s0 = Float(max(0, min(1, r.asShotSmartHDR ?? 0)))
+                if abs(s - s0) > 0.005 {
+                    let key = (s * 100).rounded()
+                    let comp = smartHDRShift[key] ?? measureSmartHDRShift(raw, s: s, s0: s0)
+                    smartHDRShift[key] = comp
+                    let shifted = ev + comp
+                    if raw.exposure != shifted { raw.exposure = shifted }
+                }
+                guard let out = raw.outputImage else { return nil }
+                return ProRAWBase.apply(out)
+            }
             // ProRAW: translated towards the sensor-RAW develop, around this photo's midtone at its as-shot
             // exposure. Measured BEFORE taking the output image (2026-12-18 fix): measuring renders the RAW
             // small, and an image taken before that came out with Smart HDR's map from the small render

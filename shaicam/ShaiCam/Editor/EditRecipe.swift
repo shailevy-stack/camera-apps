@@ -42,9 +42,15 @@ struct EditRecipe: Codable, Equatable {
     var sharpRadius: Double = 0.5              // 0...1
     /// Apple's Smart HDR local tone mapping stored in ProRAW files (1 = Apple's default, 0 = off).
     /// Mostly lifts shadows (and holds highlights) region by region, like Apple's own photo.
-    /// (2026-12-18: briefly off by default in build 202612181042; back on. Turning it off didn't change
-    /// ProRAW's highlights, the exposure anchor just lifted the frame again. ProRAWTranslation does that job.)
-    var smartHDR: Double = 1                   // 0...1
+    /// Off by default from 2026-12-20 (Shai, after Apparat Lab's chart runs): with it, ProRAW's white sat
+    /// about 1.2 stops lower than sensor RAW's, so a look landed differently on ProRAW. Raising it keeps the
+    /// mid grey in place (EditSource) and only compresses: highlights down, shadows up — Apple's HDR look.
+    var smartHDR: Double = 0                   // 0...1
+    /// ProRAW develop: 1 = flat, then sensor RAW's own curve (ProRAWBase, 2026-12-20); 0 = photos edited
+    /// before (Core Image's ProRAW default, with the ProRAW translation). Missing in older edits = 0.
+    var proRAWBase: Int = 1
+    /// Smart HDR the photo was shot with (its exposure anchor was measured with it). Nil in older edits.
+    var asShotSmartHDR: Double? = nil
     // Noise reduction — per photo (depends on its ISO), nil = automatic. Never part of a preset.
     var noiseReduction: Double? = nil          // luminance, 0...1
     var colorNoiseReduction: Double? = nil     // colour, 0...1
@@ -85,6 +91,10 @@ struct EditRecipe: Codable, Equatable {
         a.lookName = nil
         a.baseExposure = 0
         a.baseHighlights = 0
+        a.proRAWBase = EditRecipe.neutral.proRAWBase
+        a.asShotSmartHDR = nil
+        if let s = asShotSmartHDR, abs(a.smartHDR - s) < 0.0001 { a.smartHDR = EditRecipe.neutral.smartHDR }
+        if proRAWBase == 0, abs(a.smartHDR - 1) < 0.0001 { a.smartHDR = EditRecipe.neutral.smartHDR }   // older default
         return a == .neutral
     }
 
@@ -96,6 +106,9 @@ struct EditRecipe: Codable, Equatable {
         var r = EditRecipe()
         r.baseExposure = baseExposure
         r.baseHighlights = baseHighlights
+        r.proRAWBase = proRAWBase
+        r.asShotSmartHDR = asShotSmartHDR
+        r.smartHDR = asShotSmartHDR ?? (proRAWBase == 0 ? 1 : 0)      // older edits: Smart HDR was on
         return r
     }
 
@@ -126,7 +139,7 @@ struct EditRecipe: Codable, Equatable {
         r.shadowAmount *= k; r.highlightAmount *= k
         r.mistAmount *= k
         r.sharpness *= k
-        r.smartHDR = 1 + (r.smartHDR - 1) * k       // neutral is Apple's full amount
+        r.smartHDR *= k                             // neutral is off
         r.vignette *= k
         return r
     }
@@ -146,6 +159,8 @@ struct EditRecipe: Codable, Equatable {
         r.rotation = 0
         r.mirrored = false
         r.straighten = 0
+        r.proRAWBase = EditRecipe.neutral.proRAWBase
+        r.asShotSmartHDR = nil
         r.baseExposure = 0
         r.baseHighlights = 0
         r.noiseReduction = nil
@@ -231,7 +246,9 @@ extension EditRecipe {
         lookName = (try? c.decodeIfPresent(String.self, forKey: .lookName)) ?? nil
         sharpness = v(.sharpness, d.sharpness)
         sharpRadius = v(.sharpRadius, d.sharpRadius)
-        smartHDR = v(.smartHDR, d.smartHDR)
+        proRAWBase = (try? c.decodeIfPresent(Int.self, forKey: .proRAWBase)) ?? 0
+        smartHDR = v(.smartHDR, proRAWBase == 0 ? 1 : d.smartHDR)    // older edits: Smart HDR was on
+        asShotSmartHDR = (try? c.decodeIfPresent(Double.self, forKey: .asShotSmartHDR)) ?? nil
         rotation = v(.rotation, d.rotation)
         baseExposure = v(.baseExposure, d.baseExposure)
         baseHighlights = v(.baseHighlights, d.baseHighlights)

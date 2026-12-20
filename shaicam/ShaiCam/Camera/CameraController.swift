@@ -1006,6 +1006,14 @@ final class CameraController: NSObject, ObservableObject {
     /// The look to shoot with: shown live and rendered into the photo by the editor's engine.
     /// `g` is the LUT for the recipe's profile.
     func setLook(_ recipe: EditRecipe, grade g: Grade?) {
+        var recipe = recipe
+        // New shots always take the 2026-12-20 ProRAW develop, even from a look saved before it; a look's
+        // own Smart HDR from before (Apple's full amount, the old default) becomes off.
+        if recipe.proRAWBase == 0 {
+            recipe.proRAWBase = 1
+            if abs(recipe.smartHDR - 1) < 0.0001 { recipe.smartHDR = 0 }
+        }
+        recipe.asShotSmartHDR = nil
         look = recipe
         grade = g
         videoQueue.async { [self] in
@@ -1494,6 +1502,7 @@ final class CameraController: NSObject, ObservableObject {
                     var saved = recipe
                     let preview = out?.preview
                     saved.baseExposure = out?.anchorEV ?? 0
+                    saved.asShotSmartHDR = recipe.smartHDR           // the anchor was measured with it
                     saved.baseHighlights = out?.recoveredHighlights == true ? RawDeveloper.recoveryHighlights : 0
                     if zoom > 1.001 {
                         let f = Double(1 / zoom)

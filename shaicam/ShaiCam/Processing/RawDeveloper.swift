@@ -191,8 +191,9 @@ enum RawDeveloper {
         var ev: Float = 0
         for _ in 0..<4 {
             raw.exposure = ev
-            guard let img = raw.outputImage,
-                  let sample = MatchSampler.sample(crop(img, by: c)),
+            guard let img0 = raw.outputImage else { break }
+            let img = ProRAWBase.applyIfFlat(img0, raw: raw)        // ProRAW: with sensor RAW's curve, as shot
+            guard let sample = MatchSampler.sample(crop(img, by: c)),
                   let mid = MatchSampler.midtone(sample), mid > 0.005 else { break }
             let err = goal - log2(srgbToLinear(mid))
             tried.append((ev, err))

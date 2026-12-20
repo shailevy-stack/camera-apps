@@ -76,6 +76,9 @@ final class ProRAWTranslation {
     /// `midtone`: log2 of the develop's median luminance, when the caller has it (else measured here).
     static func apply(_ image: CIImage, raw: CIRAWFilter, midtone: Float? = nil) -> CIImage {
         guard raw.isLocalToneMapSupported else { return image }    // ProRAW only (sensor RAW has no Smart HDR map)
+        // From 2026-12-20 ProRAW is developed flat and given sensor RAW's curve (ProRAWBase); the
+        // translation only stays for photos edited before.
+        if ProRAWBase.isFlat(raw) { return ProRAWBase.apply(image) }
         return shared.translate(image, midtone: midtone)
     }
 
@@ -96,7 +99,7 @@ final class ProRAWTranslation {
     /// log2 of the median luminance of a RAW's develop, measured on a small develop (the filter's scale is
     /// set low for it and put back), so it costs no full-size decode. `framed` crops it like the photo.
     static func midtone(raw: CIRAWFilter, framed: (CIImage) -> CIImage = { $0 }) -> Float? {
-        guard raw.isLocalToneMapSupported, shared.active else { return nil }
+        guard raw.isLocalToneMapSupported, shared.active, !ProRAWBase.isFlat(raw) else { return nil }
         let keep = raw.scaleFactor
         let native = raw.nativeSize
         // 1,400 px (was 320 until 2026-12-19): a much smaller develop renders Smart HDR differently.

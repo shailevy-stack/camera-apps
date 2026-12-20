@@ -422,8 +422,9 @@ struct ProcessView: View {
                     SliderRow(title: "EXPOSURE", value: $recipe.exposure, range: -4...4, neutral: 0, height: 29) {
                         String(format: "%+.2f", $0)
                     }
-                    // Apple's local tone mapping, stored in ProRAW files: full by default, dial down to flatten.
-                    SliderRow(title: "SMART HDR", value: $recipe.smartHDR, range: 0...1, neutral: 1,
+                    // Apple's local tone mapping, stored in ProRAW files: off by default (2026-12-20); raising it
+                    // keeps the mid grey and compresses (highlights down, shadows up).
+                    SliderRow(title: "SMART HDR", value: $recipe.smartHDR, range: 0...1, neutral: 0,
                               centered: false, height: 29) { engine.hasSmartHDR ? "\(Int(($0 * 100).rounded()))" : "—" }
                         .disabled(!engine.hasSmartHDR)
                         .opacity(engine.hasSmartHDR ? 1 : 0.35)
