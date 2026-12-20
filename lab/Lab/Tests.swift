@@ -37,14 +37,8 @@ struct LabTest: Identifiable, Hashable {
                         "The chart fills about half the frame, not reaching the edges."],
                 avoid: ["Direct sun, moving clouds", "Coloured surfaces nearby reflecting onto the chart (a red wall, green leaves)",
                         "Touching the phone during the run"]),
-        LabTest(id: "greycard", number: 3, title: "Grey card · quick tone",
-                subtitle: "Tone only, from one grey card (no chart needed)",
-                target: .greyCard, light: "any steady light",
-                need: ["Grey card", "Tripod", "Steady light: a halogen lamp, or daylight without passing clouds"],
-                setup: ["Phone on the tripod, square to the card.",
-                        "The card fills the orange square in the middle, with some card all around it.",
-                        "Light the card evenly, without glare."],
-                avoid: ["LED or fluorescent light", "Shadows on the card", "Touching the phone during the run"]),
+        // The grey-card test (quick tone) is gone (Shai, 2026-12-20): the chart's six greys give the
+        // same and more in every chart run. Its code stays (Target.greyCard) for later use.
     ]
 }
 

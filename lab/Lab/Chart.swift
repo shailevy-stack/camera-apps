@@ -360,7 +360,10 @@ enum Chart {
         var px = [Float](repeating: 0, count: w * h * 4)
         context.render(canon, toBitmap: &px, rowBytes: w * 16, bounds: CGRect(x: 0, y: 0, width: w, height: h),
                        format: .RGBAf, colorSpace: nil)
-        // Core Image's rows start at the bottom: flip so row 0 is the top of the chart.
+        // Row 0 must be the top of the chart. Which row Core Image writes first is checked once on
+        // this device (bitmapTopFirst) rather than assumed (2026-12-20: assumed wrong, so every chart
+        // came out mirrored and its grey row was never found).
+        if bitmapTopFirst { return Pixels(data: px, w: w, h: h) }
         var flipped = [Float](repeating: 0, count: px.count)
         let row = w * 4
         for y in 0..<h {
@@ -369,6 +372,17 @@ enum Chart {
         }
         return Pixels(data: flipped, w: w, h: h)
     }
+
+    /// Whether Core Image's bitmap render writes the image's top row first: a 1 × 2 test image, white
+    /// on top (higher y), black below.
+    static let bitmapTopFirst: Bool = {
+        let white = CIImage(color: CIColor(red: 1, green: 1, blue: 1)).cropped(to: CGRect(x: 0, y: 1, width: 1, height: 1))
+        let black = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: CGRect(x: 0, y: 0, width: 1, height: 1))
+        var px = [Float](repeating: 0, count: 8)
+        context.render(white.composited(over: black), toBitmap: &px, rowBytes: 16,
+                       bounds: CGRect(x: 0, y: 0, width: 1, height: 2), format: .RGBAf, colorSpace: nil)
+        return px[0] > px[4]
+    }()
 
     /// Patch grid from the brightness profiles: patches bright, the black gaps between them dark.
     private static func fitGrid(_ px: Pixels) -> (boxes: [CGRect], gaps: [CGPoint], score: Double)? {
