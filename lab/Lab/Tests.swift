@@ -37,6 +37,15 @@ struct LabTest: Identifiable, Hashable {
                         "The chart fills about half the frame, not reaching the edges."],
                 avoid: ["Direct sun, moving clouds", "Coloured surfaces nearby reflecting onto the chart (a red wall, green leaves)",
                         "Touching the phone during the run"]),
+        LabTest(id: "chart-auto", number: 3, title: "Chart · as Apparat shoots",
+                subtitle: "ProRAW's black floor at iOS auto exposure, 0 / −1.5 / −3 EV, against sensor RAW",
+                target: .chart, light: "any steady light",
+                need: ["ColorChecker Classic", "Tripod", "The same steady light as test 1 or 2 (halogen, daylight, or a flicker-free LED panel)"],
+                setup: ["Same setup as test 1 or 2: chart against something light, even light, no glare.",
+                        "Phone on the tripod, square to the chart, about 60–80 cm away.",
+                        "The chart fills about half the frame, not reaching the edges.",
+                        "The run lets iOS expose by itself, like Apparat, at +1, 0, −1.5 and −3 EV, a sensor RAW and a ProRAW at each (about a minute)."],
+                avoid: ["Light that changes during the run", "Touching the phone during the run"]),
         // The grey-card test (quick tone) is gone (Shai, 2026-12-20): the chart's six greys give the
         // same and more in every chart run. Its code stays (Target.greyCard) for later use.
     ]

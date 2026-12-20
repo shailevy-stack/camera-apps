@@ -182,6 +182,7 @@ final class BracketRun: ObservableObject {
     }
 
     private func run(_ test: LabTest, _ camera: CameraEngine, _ ref: Reference) async throws {
+        if test.id == "chart-auto" { try await runAuto(test, camera, ref); return }
         let fm = FileManager.default
         let folder = ref.folder
         let dngFolder = folder.appendingPathComponent("DNG", isDirectory: true)
@@ -267,6 +268,80 @@ final class BracketRun: ObservableObject {
         runFolder = folder
         TestStatus.set(test, passed: passed, line: line)
         progress = "Done. Saved in Files › On My iPhone › Apparat Lab › \(folder.lastPathComponent)"
+    }
+
+    // MARK: Test 3: as Apparat shoots (2026-12-20)
+
+    /// iOS auto exposure at a few exposure biases, a sensor RAW (one frame) and a ProRAW (balanced, as
+    /// Apparat) at each, focus and white balance locked. Measures how far ProRAW's black floor sits
+    /// above sensor RAW's in the same frame, against how dark iOS recorded the ProRAW (its DNG's
+    /// BaselineExposure) — the rule Apparat needs to take ProRAW's floor out per photo.
+    static let biases: [Float] = [1, 0, -1.5, -3]
+
+    private func runAuto(_ test: LabTest, _ camera: CameraEngine, _ ref: Reference) async throws {
+        let fm = FileManager.default
+        let folder = ref.folder
+        let dngFolder = folder.appendingPathComponent("DNG", isDirectory: true)
+        guard let fit = ref.fit, let corners = ref.corners else {
+            throw NSError(domain: "Lab", code: 1, userInfo: [NSLocalizedDescriptionKey: "No chart in the reference photo"])
+        }
+        let light = ref.gradient.map { fit.lightAtPatches($0) } ?? [Double](repeating: 0, count: 24)
+        var shots: [(format: String, bias: Float, url: URL, t: Double, iso: Float)] = []
+        var n = 0
+        let total = Self.biases.count * 2
+        for bias in Self.biases {
+            for pro in [false, true] {
+                if pro && !camera.proRAWAvailable { continue }
+                if !pro && !camera.bayerAvailable { continue }
+                n += 1
+                let name = pro ? "ProRAW" : "sensor RAW"
+                progress = String(format: "Shooting · %@ at %+.1f EV · %d of %d · hands off", name, bias, n, total)
+                await camera.setProRAW(pro)
+                let e = try await camera.autoExpose(bias: bias)
+                let data = try await camera.captureRAW(proRAW: pro)
+                let url = dngFolder.appendingPathComponent(String(format: "%@ bias %+04.1f.dng", pro ? "ProRAW" : "SensorRAW", bias))
+                try data.write(to: url)
+                shots.append((name, bias, url, e.duration, e.iso))
+            }
+        }
+        await camera.setProRAW(false)
+        camera.unlock()
+        progress = "Shooting done. Measuring…"
+        var frames: [AutoFrame] = []
+        for (i, s) in shots.enumerated() {
+            progress = "Measuring frame \(i + 1) of \(shots.count)"
+            frames.append(await Task.detached(priority: .userInitiated) {
+                Self.autoFrame(s.url, s.format, s.bias, s.t, s.iso, fit, corners, light)
+            }.value)
+        }
+        let phone = "Phone: \(Self.model()) · iOS \(UIDevice.current.systemVersion) · main camera"
+        let r = AutoReport.summary(frames, phone: phone, light: test.light)
+        let text = "Reference photo: chart \(ref.note).\n\n" + r.text
+        try AutoReport.csv(frames).write(to: folder.appendingPathComponent("results.csv"), atomically: true, encoding: .utf8)
+        try text.write(to: folder.appendingPathComponent("summary.txt"), atomically: true, encoding: .utf8)
+        if !keepDNGs { try? fm.removeItem(at: dngFolder) }
+        summary = text
+        plain = r.plain
+        runFolder = folder
+        TestStatus.set(test, passed: r.passed, line: r.plain)
+        progress = "Done. Saved in Files › On My iPhone › Apparat Lab › \(folder.lastPathComponent)"
+    }
+
+    nonisolated private static func autoFrame(_ url: URL, _ format: String, _ bias: Float, _ t: Double, _ iso: Float,
+                                              _ fit: ChartFit, _ corners: [CGPoint], _ light: [Double]) -> AutoFrame {
+        let data = (try? Data(contentsOf: url)) ?? Data()
+        let ex = Measure.exif(data)
+        let baseline = CIRAWFilter(imageData: data, identifierHint: nil).map { Double($0.baselineExposure) } ?? 0
+        var patches: [(r: Double, g: Double, b: Double)]? = nil
+        if let img = Measure.develop(data, variant: .flat, longSide: 1600),
+           let p = Chart.patches(img, fit: fit.placed(in: img.extent, corners: corners)) {
+            patches = p.rgb.enumerated().map { k, c in
+                let f = pow(2, -light[k])
+                return (r: c.r * f, g: c.g * f, b: c.b * f)
+            }
+        }
+        return AutoFrame(format: format, bias: Double(bias), exposureTime: ex?.time ?? t, iso: ex?.iso ?? Double(iso),
+                         baselineExposure: baseline, patches: patches)
     }
 
     nonisolated private static func writeJPEG(_ cg: CGImage, _ url: URL) {

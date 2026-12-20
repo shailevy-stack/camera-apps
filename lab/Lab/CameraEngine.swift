@@ -154,6 +154,21 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// iOS auto exposure with an exposure bias, as Apparat shoots (focus and white balance stay locked).
+    /// Waits for the exposure to settle; returns the shutter time and ISO iOS chose.
+    func autoExpose(bias: Float) async throws -> (duration: Double, iso: Float) {
+        guard let d = device else { throw LabError.noCamera }
+        try await onQueue {
+            try d.lockForConfiguration()
+            if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+            let b = max(d.minExposureTargetBias, min(d.maxExposureTargetBias, bias))
+            d.setExposureTargetBias(b, completionHandler: nil)
+            d.unlockForConfiguration()
+        }
+        try await Task.sleep(nanoseconds: 2_500_000_000)          // let iOS settle on it
+        return try await onQueue { (d.exposureDuration.seconds, d.iso) }
+    }
+
     /// Back to auto after a run.
     func unlock() {
         guard let d = device else { return }
@@ -162,6 +177,7 @@ final class CameraEngine: NSObject, ObservableObject {
             if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
             if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
             if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }
+            d.setExposureTargetBias(0, completionHandler: nil)
             d.unlockForConfiguration()
         }
     }

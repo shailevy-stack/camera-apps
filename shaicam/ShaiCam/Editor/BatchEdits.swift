@@ -74,8 +74,12 @@ enum BatchEdits {
                     } else if let cur = Self.currentData(job.asset) {
                         let isRaw = cur.uti.flatMap { UTType($0) }.map { $0.conforms(to: .rawImage) } ?? false
                         if isRaw {
-                            // RAW only: develop it as PROCESS shows it.
-                            if let data = EditPipeline.export(source: cur.data, isRaw: true, recipe: EditRecipe(),
+                            // RAW only: develop it as PROCESS shows it — with the photo's as-shot exposure
+                            // and framing (2026-12-20: a blank recipe left ProRAW at −1.5 EV 0.7 stops dark).
+                            var asShot = job.recipe?.asShotOnly ?? EditRecipe()
+                            asShot.crop = job.recipe?.crop
+                            asShot.cropAspect = job.recipe?.cropAspect
+                            if let data = EditPipeline.export(source: cur.data, isRaw: true, recipe: asShot,
                                                               grade: nil, format: picture) {
                                 file = (data, ext)
                             }

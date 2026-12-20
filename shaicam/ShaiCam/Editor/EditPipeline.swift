@@ -754,12 +754,14 @@ final class EditSource {
     private let processed: CIImage?
     /// ProRAW: log2 of the develop's median luminance at an as-shot exposure, for the ProRAW translation.
     private var proMidtone: (ev: Float, mid: Float)?
-    /// ProRAW, flat develop: exposure (stops) that keeps the mid grey in place, per Smart HDR amount (× 100).
-    private var smartHDRShift: [Float: Float] = [:]
+    /// ProRAW, flat develop: exposure (stops) that keeps the mid grey in place, at a few Smart HDR amounts.
+    private var smartHDRTable: (s0: Float, table: [(s: Float, shift: Float)])?
+    private static let smartHDRAmounts: [Float] = [0, 0.0625, 0.125, 0.25, 0.5, 0.75, 1]
 
-    /// How much Smart HDR at `s` lifts the mid grey compared with `s0` (stops to take off). Small develop,
-    /// filter settings put back afterwards.
-    private func measureSmartHDRShift(_ raw: CIRAWFilter, s: Float, s0: Float) -> Float {
+    /// How much Smart HDR lifts the mid grey compared with the as-shot amount `s0`, at each of
+    /// `smartHDRAmounts` (stops to take off). Small develops, filter settings put back afterwards.
+    /// Limit ±6 stops (2026-12-20: ±3 was reached at 61 % on a dark ProRAW, which then still brightened).
+    private func measureSmartHDRTable(_ raw: CIRAWFilter, s0: Float) -> [(s: Float, shift: Float)] {
         let keepScale = raw.scaleFactor, keepLTM = raw.localToneMapAmount
         let full = EditPipeline.defaultLocalToneMap(raw)
         let native = raw.nativeSize
@@ -770,10 +772,26 @@ final class EditSource {
             guard let img = raw.outputImage else { return nil }
             return ProRAWTranslation.midtone(of: ProRAWBase.apply(img))
         }
-        guard let a = mid(s0), let b = mid(s) else { return 0 }
-        let shift = max(-3, min(3, a - b))
-        MatchDebug.log(String(format: "smart HDR %.0f %% (shot %.0f %%): mid grey kept, exposure %+.2f", s * 100, s0 * 100, shift))
-        return shift
+        guard let a = mid(s0) else { return [(0, 0), (1, 0)] }
+        var t: [(s: Float, shift: Float)] = []
+        for s in Self.smartHDRAmounts {
+            let shift = abs(s - s0) < 0.005 ? 0 : (mid(s).map { max(-6, min(6, a - $0)) } ?? 0)
+            t.append((s, shift))
+        }
+        MatchDebug.log("smart HDR table (shot \(Int(s0 * 100)) %): " +
+                       t.map { String(format: "%.0f %% %+.2f", $0.s * 100, $0.shift) }.joined(separator: " · "))
+        return t
+    }
+
+    private static func interpolate(_ t: [(s: Float, shift: Float)], at s: Float) -> Float {
+        guard let first = t.first, let last = t.last else { return 0 }
+        if s <= first.s { return first.shift }
+        if s >= last.s { return last.shift }
+        for i in 1..<t.count where s <= t[i].s {
+            let a = t[i - 1], b = t[i]
+            return a.shift + (b.shift - a.shift) * (s - a.s) / max(b.s - a.s, 1e-6)
+        }
+        return last.shift
     }
     var isRaw: Bool { raw != nil }
 
@@ -843,9 +861,10 @@ final class EditSource {
             if ProRAWBase.isFlat(raw) {
                 let s = Float(max(0, min(1, r.smartHDR))), s0 = Float(max(0, min(1, r.asShotSmartHDR ?? 0)))
                 if abs(s - s0) > 0.005 {
-                    let key = (s * 100).rounded()
-                    let comp = smartHDRShift[key] ?? measureSmartHDRShift(raw, s: s, s0: s0)
-                    smartHDRShift[key] = comp
+                    // One table per photo (2026-12-20: measuring at every 1 % made the slider lag and
+                    // the correction arrive a frame late): a few amounts, in between interpolated.
+                    if smartHDRTable == nil || smartHDRTable?.s0 != s0 { smartHDRTable = (s0, measureSmartHDRTable(raw, s0: s0)) }
+                    let comp = Self.interpolate(smartHDRTable!.table, at: s)
                     let shifted = ev + comp
                     if raw.exposure != shifted { raw.exposure = shifted }
                 }
