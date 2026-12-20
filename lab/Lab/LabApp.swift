@@ -279,6 +279,70 @@ final class BracketRun: ObservableObject {
         progress = "Done. Saved in Files › On My iPhone › Apparat Lab › \(folder.lastPathComponent)"
     }
 
+    // MARK: Measure a saved run again (2026-12-20)
+
+    /// The newest run of this test that has its DNGs and a result.
+    static func lastRun(_ test: LabTest) -> URL? {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let runs = ((try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("Run ") && $0.lastPathComponent.hasSuffix(test.id) }
+            .filter { fm.fileExists(atPath: $0.appendingPathComponent("DNG/Reference.dng").path)
+                   && fm.fileExists(atPath: $0.appendingPathComponent("results.csv").path) }
+        return runs.sorted { $0.lastPathComponent > $1.lastPathComponent }.first
+    }
+
+    /// Test 3 measured again from a saved run's DNGs, with this build's measurements: the chart found
+    /// again in the reference photo. Writes "summary (measured again).txt" and "results (measured again).csv".
+    func remeasure(_ test: LabTest) {
+        guard phase == .setup || phase == .done, let folder = Self.lastRun(test) else { return }
+        phase = .running
+        progress = "Measuring \(folder.lastPathComponent) again…"
+        Task {
+            do {
+                let refData = try Data(contentsOf: folder.appendingPathComponent("DNG/Reference.dng"))
+                let found = await Task.detached(priority: .userInitiated) { () -> (ChartFit, [CGPoint], (gx: Double, gy: Double)?, String)? in
+                    guard let img = Measure.develop(refData, variant: .apparat, longSide: 1600) else { return nil }
+                    let r = Chart.find(in: img, hint: nil, debug: false)
+                    guard let fit = r.fit else { return nil }
+                    let g = Chart.canonical(img, fit: fit).flatMap(Chart.render).flatMap { Chart.lightGradient($0, fit: fit) }
+                    return (fit, fit.normalised(in: img.extent), g, r.note)
+                }.value
+                guard let f = found else {
+                    throw NSError(domain: "Lab", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chart not found in that run's reference photo"])
+                }
+                let (fit, corners, gradient, note) = f
+                let light = gradient.map { fit.lightAtPatches($0) } ?? [Double](repeating: 0, count: 24)
+                let fm = FileManager.default
+                let dngs = ((try? fm.contentsOfDirectory(at: folder.appendingPathComponent("DNG"), includingPropertiesForKeys: nil)) ?? [])
+                    .filter { $0.pathExtension.lowercased() == "dng" && $0.lastPathComponent.contains(" bias ") }
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                var frames: [AutoFrame] = []
+                for (i, url) in dngs.enumerated() {
+                    let name = url.deletingPathExtension().lastPathComponent        // "ProRAW bias -1.5"
+                    let format = name.hasPrefix("ProRAW") ? "ProRAW" : "sensor RAW"
+                    let bias = Float(name.components(separatedBy: " bias ").last ?? "0") ?? 0
+                    progress = "Measuring frame \(i + 1) of \(dngs.count) again"
+                    frames.append(await Task.detached(priority: .userInitiated) {
+                        Self.autoFrame(url, format, bias, 0, 0, fit, corners, light)
+                    }.value)
+                }
+                let phone = "Phone: \(Self.model()) · iOS \(UIDevice.current.systemVersion) · main camera"
+                let r = AutoReport.summary(frames, phone: phone, light: test.light)
+                let text = "Measured again from the saved DNGs of \(folder.lastPathComponent). Reference photo: chart \(note).\n\n" + r.text
+                try AutoReport.csv(frames).write(to: folder.appendingPathComponent("results (measured again).csv"), atomically: true, encoding: .utf8)
+                try text.write(to: folder.appendingPathComponent("summary (measured again).txt"), atomically: true, encoding: .utf8)
+                summary = text
+                plain = r.plain
+                runFolder = folder
+                progress = "Done. Saved in \(folder.lastPathComponent): summary (measured again).txt"
+            } catch {
+                progress = "Stopped: \(error.localizedDescription)"
+            }
+            phase = .done
+        }
+    }
+
     // MARK: Test 3: as Apparat shoots (2026-12-20)
 
     /// iOS auto exposure at a few exposure biases, a sensor RAW (one frame) and a ProRAW (balanced, as
@@ -480,6 +544,10 @@ struct TestView: View {
                     }
                     Text("START takes one reference photo and checks it: chart, light, exposure, flicker. Then you decide.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if test.id == "chart-auto", BracketRun.lastRun(test) != nil {
+                        Button("Measure the last run again (no new photos)") { run.remeasure(test) }
+                            .font(.callout)
+                    }
                 case .analysing:
                     preview
                     Text(run.progress).font(.system(size: 13, design: .monospaced))
