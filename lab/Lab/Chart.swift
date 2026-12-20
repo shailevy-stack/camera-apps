@@ -108,6 +108,38 @@ enum Chart {
         var note = ""
         let all = detect(roi: nil)
         if let f = tryObservations(all, roi: nil) { fit = f; note = "found by its rectangle" }
+        // The patches themselves: bright squares on black, found wherever the card's edge is lost
+        // against its background (2026-12-20: the chart standing on a dark board).
+        if fit == nil {
+            let req = VNDetectRectanglesRequest()
+            req.minimumAspectRatio = 0.7
+            req.maximumAspectRatio = 1.0
+            req.minimumSize = 0.03
+            req.quadratureTolerance = 20
+            req.minimumConfidence = 0.3
+            req.maximumObservations = 60
+            let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+            var squares: [[CGPoint]] = []
+            if (try? handler.perform([req])) != nil {
+                let obs = req.results ?? []
+                let areas = obs.map { Double(area($0)) }.sorted()
+                if !areas.isEmpty {
+                    let med = areas[areas.count / 2]
+                    for o in obs where Double(area(o)) > med * 0.45 && Double(area(o)) < med * 2.2 {
+                        squares.append([o.topLeft, o.topRight, o.bottomRight, o.bottomLeft].map(pt))
+                    }
+                }
+            }
+            squares = largestCluster(squares)
+            if squares.count >= 10, let q = cardFromPatches(squares) {
+                candidates.append(contentsOf: squares)
+                candidates.append(q)
+                let (f, why) = tryQuad(image, q)
+                if let f { fit = f; note = "found by its \(squares.count) patches" } else { reasons.append("from \(squares.count) patches: " + why) }
+            } else {
+                reasons.append("only \(squares.count) patches seen")
+            }
+        }
         if fit == nil, let h = hintPts {
             let xs = h.map { ($0.x - e.minX) / e.width }, ys = h.map { ($0.y - e.minY) / e.height }
             var roi = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
@@ -125,6 +157,85 @@ enum Chart {
         let pic = debug ? debugPicture(cg, candidates: candidates, chosen: fit.map { [$0.topLeft, $0.topRight, $0.bottomRight, $0.bottomLeft] },
                                         toPicture: { CGPoint(x: ($0.x - e.minX) * scale, y: ($0.y - e.minY) * scale) }) : nil
         return FindResult(fit: fit, note: note, debug: pic)
+    }
+
+    /// The card's corners from its patches: the smallest rectangle around all patch corners, widened
+    /// by the card's margins (about 3 % of the long side and 6.5 % of the short side beyond the
+    /// patches). Ordered top left, top right, bottom right, bottom left (y up).
+    static func cardFromPatches(_ squares: [[CGPoint]]) -> [CGPoint]? {
+        let pts = squares.flatMap { $0 }
+        guard let r = minAreaRect(pts) else { return nil }
+        let c = CGPoint(x: r.map(\.x).reduce(0, +) / 4, y: r.map(\.y).reduce(0, +) / 4)
+        let e1 = CGPoint(x: r[1].x - r[0].x, y: r[1].y - r[0].y), e2 = CGPoint(x: r[3].x - r[0].x, y: r[3].y - r[0].y)
+        let l1 = hypot(e1.x, e1.y), l2 = hypot(e2.x, e2.y)
+        guard l1 > 1, l2 > 1 else { return nil }
+        let u = CGPoint(x: e1.x / l1, y: e1.y / l1), v = CGPoint(x: e2.x / l2, y: e2.y / l2)
+        let longIsU = l1 >= l2
+        let a = l1 / 2 * (longIsU ? 1.064 : 1.149), b = l2 / 2 * (longIsU ? 1.149 : 1.064)
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map { s -> CGPoint in
+            CGPoint(x: c.x + CGFloat(s.0) * a * u.x + CGFloat(s.1) * b * v.x, y: c.y + CGFloat(s.0) * a * u.y + CGFloat(s.1) * b * v.y)
+        }
+        // Name them by position (y up): top left has the largest y − x, and so on.
+        guard let tl = corners.max(by: { ($0.y - $0.x) < ($1.y - $1.x) }),
+              let tr = corners.max(by: { ($0.x + $0.y) < ($1.x + $1.y) }),
+              let br = corners.max(by: { ($0.x - $0.y) < ($1.x - $1.y) }),
+              let bl = corners.min(by: { ($0.x + $0.y) < ($1.x + $1.y) }) else { return nil }
+        return [tl, tr, br, bl]
+    }
+
+    /// Only the squares that sit together (neighbours closer than about two patch sides): the chart,
+    /// not stray squares elsewhere in the picture.
+    static func largestCluster(_ squares: [[CGPoint]]) -> [[CGPoint]] {
+        guard squares.count > 1 else { return squares }
+        let centres = squares.map { q in CGPoint(x: q.map(\.x).reduce(0, +) / 4, y: q.map(\.y).reduce(0, +) / 4) }
+        let sides = squares.map { q in (dist(q[0], q[1]) + dist(q[1], q[2])) / 2 }.sorted()
+        let reach = sides[sides.count / 2] * 2.0
+        var group = [Int](repeating: -1, count: squares.count)
+        var g = 0
+        for i in 0..<squares.count where group[i] < 0 {
+            var stack = [i]; group[i] = g
+            while let k = stack.popLast() {
+                for j in 0..<squares.count where group[j] < 0 && dist(centres[k], centres[j]) < reach {
+                    group[j] = g; stack.append(j)
+                }
+            }
+            g += 1
+        }
+        var counts = [Int](repeating: 0, count: g)
+        for x in group { counts[x] += 1 }
+        guard let best = counts.indices.max(by: { counts[$0] < counts[$1] }) else { return squares }
+        // Duplicates (the same patch found twice) only add corners inside the patch: harmless.
+        return squares.indices.filter { group[$0] == best }.map { squares[$0] }
+    }
+
+    /// Smallest-area rectangle around points (rotating the convex hull's edges): 4 corners in order.
+    static func minAreaRect(_ points: [CGPoint]) -> [CGPoint]? {
+        let p = points.sorted { $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x }
+        guard p.count >= 3 else { return nil }
+        func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat { (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
+        var lower: [CGPoint] = [], upper: [CGPoint] = []
+        for q in p { while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], q) <= 0 { lower.removeLast() }; lower.append(q) }
+        for q in p.reversed() { while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], q) <= 0 { upper.removeLast() }; upper.append(q) }
+        let hull = Array(lower.dropLast() + upper.dropLast())
+        guard hull.count >= 3 else { return nil }
+        var best: (area: CGFloat, corners: [CGPoint])? = nil
+        for i in 0..<hull.count {
+            let a = hull[i], b = hull[(i + 1) % hull.count]
+            let len = hypot(b.x - a.x, b.y - a.y)
+            guard len > 1e-6 else { continue }
+            let ux = (b.x - a.x) / len, uy = (b.y - a.y) / len
+            var minU = CGFloat.infinity, maxU = -CGFloat.infinity, minV = CGFloat.infinity, maxV = -CGFloat.infinity
+            for q in hull {
+                let du = q.x * ux + q.y * uy, dv = -q.x * uy + q.y * ux
+                minU = min(minU, du); maxU = max(maxU, du); minV = min(minV, dv); maxV = max(maxV, dv)
+            }
+            let ar = (maxU - minU) * (maxV - minV)
+            if best == nil || ar < best!.area {
+                func back(_ du: CGFloat, _ dv: CGFloat) -> CGPoint { CGPoint(x: du * ux - dv * uy, y: du * uy + dv * ux) }
+                best = (ar, [back(minU, minV), back(maxU, minV), back(maxU, maxV), back(minU, maxV)])
+            }
+        }
+        return best?.corners
     }
 
     /// Four corners (image coordinates, any order around) → a chart fit, or why not.
