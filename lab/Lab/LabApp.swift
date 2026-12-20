@@ -189,14 +189,15 @@ final class BracketRun: ObservableObject {
         let note = String(format: "Metered: %.5f s at ISO %.0f (base). Bracket −6 … +4 EV in half stops by shutter time. Light: %@.",
                           metered, iso, test.light)
 
-        var formats: [Bool] = []
-        if camera.bayerAvailable { formats.append(false) }
-        if camera.proRAWAvailable { formats.append(true) }
+        // sensor RAW; ProRAW as Apparat shoots it; ProRAW at the fastest quality (maybe one unmerged frame).
+        var formats: [(pro: Bool, fast: Bool)] = []
+        if camera.bayerAvailable { formats.append((false, false)) }
+        if camera.proRAWAvailable { formats.append((true, false)); formats.append((true, true)) }
         var shots: [Shot] = []
         let total = formats.count * Self.evs.count
         var n = 0
-        for pro in formats {
-            let name = pro ? "ProRAW" : "sensor RAW"
+        for (pro, fast) in formats {
+            let name = pro ? (fast ? "ProRAW fast" : "ProRAW") : "sensor RAW"
             await camera.setProRAW(pro)
             try await Task.sleep(nanoseconds: 500_000_000)
             var last = -1.0
@@ -208,8 +209,8 @@ final class BracketRun: ObservableObject {
                 progress = String(format: "Shooting · %@ %+.1f EV · %d of %d · hands off", name, ev, n, total)
                 try await camera.setExposure(duration: duration, iso: iso)
                 try await Task.sleep(nanoseconds: 250_000_000 + UInt64(duration * 2e9))
-                let data = try await camera.captureRAW(proRAW: pro)
-                let url = dngFolder.appendingPathComponent(String(format: "%@ %+05.1f EV.dng", pro ? "ProRAW" : "SensorRAW", ev))
+                let data = try await camera.captureRAW(proRAW: pro, fast: fast)
+                let url = dngFolder.appendingPathComponent(String(format: "%@ %+05.1f EV.dng", pro ? (fast ? "ProRAWfast" : "ProRAW") : "SensorRAW", ev))
                 try data.write(to: url)
                 shots.append(Shot(format: name, ev: ev, duration: duration, url: url))
             }
@@ -237,7 +238,7 @@ final class BracketRun: ObservableObject {
             }
             let light = ref.gradient.map { fit.lightAtPatches($0) } ?? [Double](repeating: 0, count: 24)
             var frames: [ChartFrame] = []
-            for fmt in ["sensor RAW", "ProRAW"] {
+            for fmt in ChartReport.formats {
                 let fs = shots.filter { $0.format == fmt }
                 for (i, s) in fs.enumerated() {
                     progress = "Measuring \(fmt) · frame \(i + 1) of \(fs.count)"
@@ -447,7 +448,7 @@ struct TestView: View {
                 bigButton(r.ok ? "RUN TEST" : "RUN ANYWAY") { run.runTest(test, camera: camera) }
                     .disabled(r.fit == nil && test.target == .chart)
             }
-            Text("The test shoots about 40 frames (2–3 minutes). Don't touch the phone or the chart.")
+            Text("The test shoots about 60 frames (3–5 minutes). Don't touch the phone or the chart.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }

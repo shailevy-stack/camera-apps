@@ -167,7 +167,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     /// One RAW frame (DNG data). ProRAW: the whole sensor, quality as in Apparat; sensor RAW: one frame.
-    func captureRAW(proRAW: Bool) async throws -> Data {
+    func captureRAW(proRAW: Bool, fast: Bool = false) async throws -> Data {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Data, Error>) in
             queue.async {
                 let formats = self.photoOutput.availableRawPhotoPixelFormatTypes
@@ -177,7 +177,9 @@ final class CameraEngine: NSObject, ObservableObject {
                 guard let format else { c.resume(throwing: LabError.noFormat(proRAW ? "ProRAW" : "sensor RAW")); return }
                 let s = AVCapturePhotoSettings(rawPixelFormatType: format)
                 if proRAW { s.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions }
-                s.photoQualityPrioritization = proRAW ? .balanced : .speed
+                // ProRAW as Apparat shoots it: balanced (Apple merges frames and evens out the brightness);
+                // "fast": speed, to see whether a single unmerged ProRAW frame follows the exposure.
+                s.photoQualityPrioritization = proRAW && !fast ? .balanced : .speed
                 s.flashMode = .off
                 let id = s.uniqueID
                 let delegate = RawDelegate { [weak self] result in

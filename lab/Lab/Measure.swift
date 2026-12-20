@@ -57,11 +57,13 @@ enum Measure {
             break
         case .flat:
             raw.boostAmount = 0
+            raw.boostShadowAmount = 0          // 2026-12-20: shadows fell off too steeply without this
             raw.baselineExposure = 0
             if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
         case .flatSmartHDR:
             guard raw.isLocalToneMapSupported else { return nil }
             raw.boostAmount = 0
+            raw.boostShadowAmount = 0
             raw.baselineExposure = 0
             raw.localToneMapAmount = 1
         }
