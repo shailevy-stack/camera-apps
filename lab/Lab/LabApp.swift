@@ -18,12 +18,32 @@ struct LabApp: App {
 
 // MARK: - Runs
 
-/// One test run: the bracket on the main camera (sensor RAW, then ProRAW), then the measuring.
-/// Saved in the app's folder (Files › On My iPhone › Apparat Lab › Run …): summary.txt, results.csv, DNG/.
+/// The reference photo taken at START: the chart found and checked before the bracket runs.
+struct Reference {
+    var folder: URL
+    var metered: Double            // seconds at base ISO
+    var iso: Float
+    var flicker: Double?
+    var corners: [CGPoint]?        // chart corners as fractions of the image (y up)
+    var fit: ChartFit?
+    var gradient: (gx: Double, gy: Double)?
+    var note: String
+    var lines: [String]
+    var ok: Bool
+    var photo: UIImage?
+    var squared: UIImage?
+}
+
+/// A test: START takes one reference photo and analyses it (chart, light, exposure, flicker); "Run
+/// test" then shoots the bracket on the main camera (sensor RAW, then ProRAW) with the chart's position
+/// from the reference photo, and measures. Saved in the app's folder (Files › On My iPhone ›
+/// Apparat Lab › Run …): summary.txt, results.csv, the chart pictures, DNG/.
 @MainActor
 final class BracketRun: ObservableObject {
-    @Published var running = false
+    enum Phase { case setup, analysing, reference, running, done }
+    @Published var phase: Phase = .setup
     @Published var progress = ""
+    @Published var ref: Reference?
     @Published var summary: String?
     @Published var plain: String?
     @Published var runFolder: URL?
@@ -34,46 +54,141 @@ final class BracketRun: ObservableObject {
 
     private struct Shot { var format: String; var ev: Double; var duration: Double; var url: URL }
 
-    /// The chart's corners in the live view when START was pressed (normalised, origin top left).
-    private var hint: [CGPoint]?
+    // MARK: Reference
 
-    func start(_ test: LabTest, camera: CameraEngine, hint: [CGPoint]? = nil, done: @escaping () -> Void) {
-        self.hint = hint?.count == 4 ? hint : nil
-        guard !running else { return }
-        running = true
-        summary = nil; plain = nil; runFolder = nil
+    func takeReference(_ test: LabTest, camera: CameraEngine) {
+        guard phase == .setup || phase == .reference || phase == .done else { return }
+        phase = .analysing
+        summary = nil; plain = nil; runFolder = nil; ref = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task {
+            do {
+                ref = try await reference(test, camera)
+                phase = .reference
+            } catch {
+                progress = "Stopped: \(error.localizedDescription)"
+                camera.unlock()
+                phase = .setup
+            }
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+    func back(camera: CameraEngine) {
+        camera.unlock()
+        ref = nil
+        phase = .setup
+    }
+
+    private func reference(_ test: LabTest, _ camera: CameraEngine) async throws -> Reference {
+        let fm = FileManager.default
+        let stamp: String = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH.mm.ss"; return f.string(from: Date()) }()
+        let folder = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Run \(stamp) \(test.id)", isDirectory: true)
+        try fm.createDirectory(at: folder.appendingPathComponent("DNG", isDirectory: true), withIntermediateDirectories: true)
+
+        progress = "Hands off: starting in 2 s"
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        progress = "Testing the light for flicker…"
+        let flicker = await camera.flickerTest()
+        progress = "Metering and locking focus, white balance, exposure…"
+        let metered = try await camera.meterAndLock()
+        let iso = camera.minISO
+        try await camera.setExposure(duration: min(max(metered, camera.minDuration), camera.maxDuration), iso: iso)
+        try await Task.sleep(nanoseconds: 300_000_000 + UInt64(metered * 2e9))
+        progress = "Reference photo…"
+        let pro = !camera.bayerAvailable
+        await camera.setProRAW(pro)
+        let data = try await camera.captureRAW(proRAW: pro)
+        try data.write(to: folder.appendingPathComponent("DNG/Reference.dng"))
+        progress = "Looking at the reference photo…"
+
+        let analysed = await Task.detached(priority: .userInitiated) { () -> (FindResultBox, CGImage?, (gx: Double, gy: Double)?, [Double]?, CGRect) in
+            guard let img = Measure.develop(data, variant: .apparat, longSide: 1600) else { return (FindResultBox(nil, "couldn't develop the photo", nil), nil, nil, nil, .zero) }
+            let r = Chart.find(in: img, hint: nil, debug: true)
+            guard let fit = r.fit else { return (FindResultBox(nil, r.note, r.debug), nil, nil, nil, img.extent) }
+            let px = Chart.canonical(img, fit: fit).flatMap(Chart.render)
+            let g = px.flatMap { Chart.lightGradient($0, fit: fit) }
+            let flat = Measure.develop(data, variant: .flat, longSide: 1600).flatMap { Chart.patches($0, fit: fit) }
+            let maxes = flat.map { $0.rgb.map { max($0.r, $0.g, $0.b) } }
+            return (FindResultBox(fit, r.note, r.debug), Chart.debugChart(img, fit: fit), g, maxes, img.extent)
+        }.value
+        let found = analysed.0
+        var lines: [String] = []
+        var ok = true
+        if found.fit != nil {
+            lines.append("✓ Chart found (\(found.note))")
+        } else {
+            lines.append("✗ Chart not found: \(found.note). Is the whole chart in view, sharp, and not covered?")
+            ok = false
+        }
+        if let f = flicker {
+            lines.append(f < 0.03 ? String(format: "✓ No flicker (%.1f %%)", f * 100)
+                                  : String(format: "✗ The light flickers (%.0f %%): LED or fluorescent? Halogen or daylight gives clean results", f * 100))
+            if f >= 0.03 { ok = false }
+        }
+        if let g = analysed.2 {
+            let loss = 1 - pow(2, -(abs(g.gx) + abs(g.gy)))
+            let side = Self.darkerSide(g, fit: found.fit)
+            if loss < 0.1 { lines.append(String(format: "✓ Even light (%.0f %% across the chart)", loss * 100)) }
+            else if loss < 0.5 { lines.append(String(format: "✓ Light: the %@ of the chart gets %.0f %% less light. Corrected in the results.", side, loss * 100)) }
+            else { lines.append(String(format: "! Light: the %@ of the chart gets %.0f %% less light. Corrected, but better: lamp further away, level with the chart's middle.", side, loss * 100)) }
+        }
+        if let m = analysed.3 {
+            let white = m[18], top = m.max() ?? 0
+            if top >= 0.98 { lines.append("! Something on the chart is clipped at the metered exposure (glare?)"); ok = false }
+            else { lines.append(String(format: "✓ Exposure: white patch at %.0f %% of clipping", white / 0.98 * 100)) }
+        }
+        let photo = found.debug.map { UIImage(cgImage: $0) }
+        let squared = analysed.1.map { UIImage(cgImage: $0) }
+        if let p = found.debug { Self.writeJPEG(p, folder.appendingPathComponent("reference chart.jpg")) }
+        if let q = analysed.1 { Self.writeJPEG(q, folder.appendingPathComponent("reference squared.jpg")) }
+        let corners = found.fit.map { $0.normalised(in: analysed.4) }
+        progress = ok ? "Reference checked. Run the test, or go back to adjust." : "Something needs fixing first (see above), or run anyway."
+        return Reference(folder: folder, metered: metered, iso: iso, flicker: flicker, corners: corners, fit: found.fit,
+                         gradient: analysed.2, note: found.note, lines: lines, ok: ok, photo: photo, squared: squared)
+    }
+
+    /// Which side of the chart, as seen in the photo, gets less light.
+    nonisolated static func darkerSide(_ g: (gx: Double, gy: Double), fit: ChartFit?) -> String {
+        guard let fit else { return "one side" }
+        let ux = Double(fit.topRight.x - fit.topLeft.x), uy = Double(fit.topRight.y - fit.topLeft.y)
+        let vx = Double(fit.bottomLeft.x - fit.topLeft.x), vy = Double(fit.bottomLeft.y - fit.topLeft.y)
+        let lu = max(hypot(ux, uy), 1), lv = max(hypot(vx, vy), 1)
+        let Gx = g.gx * ux / lu + g.gy * vx / lv, Gy = g.gx * uy / lu + g.gy * vy / lv
+        if abs(Gy) >= abs(Gx) { return Gy > 0 ? "bottom" : "top" }
+        return Gx > 0 ? "left" : "right"
+    }
+
+    // MARK: The bracket
+
+    func runTest(_ test: LabTest, camera: CameraEngine) {
+        guard phase == .reference, let ref else { return }
+        phase = .running
         UIApplication.shared.isIdleTimerDisabled = true
         Task {
             defer {
-                running = false
                 UIApplication.shared.isIdleTimerDisabled = false
                 camera.unlock()
-                done()
             }
-            do { try await run(test, camera) } catch {
+            do {
+                try await run(test, camera, ref)
+                phase = .done
+            } catch {
                 progress = "Stopped: \(error.localizedDescription)"
                 TestStatus.set(test, passed: false, line: "Stopped: \(error.localizedDescription)")
+                phase = .done
             }
         }
     }
 
-    private func run(_ test: LabTest, _ camera: CameraEngine) async throws {
+    private func run(_ test: LabTest, _ camera: CameraEngine, _ ref: Reference) async throws {
         let fm = FileManager.default
-        let stamp: String = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH.mm.ss"; return f.string(from: Date()) }()
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let folder = docs.appendingPathComponent("Run \(stamp) \(test.id)", isDirectory: true)
+        let folder = ref.folder
         let dngFolder = folder.appendingPathComponent("DNG", isDirectory: true)
-        try fm.createDirectory(at: dngFolder, withIntermediateDirectories: true)
-
-        progress = "Hands off: starting in 3 s"
-        try await Task.sleep(nanoseconds: 3_000_000_000)
-        progress = "Metering and locking focus, white balance, exposure…"
-        let metered = try await camera.meterAndLock()
-        let iso = camera.minISO
+        let metered = ref.metered, iso = ref.iso
         let note = String(format: "Metered: %.5f s at ISO %.0f (base). Bracket −6 … +4 EV in half stops by shutter time. Light: %@.",
                           metered, iso, test.light)
 
-        // 1. Shoot.
         var formats: [Bool] = []
         if camera.bayerAvailable { formats.append(false) }
         if camera.proRAWAvailable { formats.append(true) }
@@ -103,7 +218,6 @@ final class BracketRun: ObservableObject {
         camera.unlock()
         progress = "Shooting done. Measuring…"
 
-        // 2. Measure.
         let phone = "Phone: \(Self.model()) · iOS \(UIDevice.current.systemVersion) · main camera"
         let text: String, line: String, passed: Bool, csv: String
         switch test.target {
@@ -118,50 +232,30 @@ final class BracketRun: ObservableObject {
             passed = Measure.fit(frames.filter { $0.format == "sensor RAW" }, variant: .flat) != nil
             csv = Measure.csv(frames)
         case .chart:
+            guard let fit = ref.fit, let corners = ref.corners else {
+                throw NSError(domain: "Lab", code: 1, userInfo: [NSLocalizedDescriptionKey: "No chart in the reference photo"])
+            }
+            let light = ref.gradient.map { fit.lightAtPatches($0) } ?? [Double](repeating: 0, count: 24)
             var frames: [ChartFrame] = []
-            var evenness: [String: Double] = [:]
-            var missing: [String] = []
-            var notes: [String] = []
-            let hint = self.hint
             for fmt in ["sensor RAW", "ProRAW"] {
                 let fs = shots.filter { $0.format == fmt }
-                guard let ref = fs.min(by: { abs($0.ev) < abs($1.ev) }) else { continue }
-                progress = "Finding the chart (\(fmt))…"
-                let pictureBase = folder.appendingPathComponent("chart " + fmt)
-                let found = await Task.detached(priority: .userInitiated) { () -> (ChartFit, Double, String)? in
-                    guard let data = try? Data(contentsOf: ref.url) else { return nil }
-                    var lastNote = "couldn't read the DNG"
-                    for v in [Variant.apparat, .flat] {
-                        guard let img = Measure.develop(data, variant: v, longSide: 1600) else { continue }
-                        let r = Chart.find(in: img, hint: hint, debug: true)
-                        if let pic = r.debug { Self.writeJPEG(pic, pictureBase.appendingPathExtension("jpg")) }
-                        lastNote = r.note
-                        guard let fit = r.fit else { continue }
-                        if let sq = Chart.debugChart(img, fit: fit) { Self.writeJPEG(sq, URL(fileURLWithPath: pictureBase.path + " squared.jpg")) }
-                        let ev = Chart.canonical(img, fit: fit).flatMap(Chart.render).map { Chart.evenness($0, fit: fit) } ?? 1
-                        return (fit, ev, "\(fmt): chart \(r.note) (\(v.rawValue) develop)")
-                    }
-                    return Self.failed(fmt, lastNote)
-                }.value
-                guard let hit = found, hit.1 >= 0 else {
-                    if let f = found { notes.append(f.2) }
-                    missing.append(fmt); continue
-                }
-                notes.append(hit.2)
-                let fit = hit.0
-                evenness[fmt] = hit.1
                 for (i, s) in fs.enumerated() {
                     progress = "Measuring \(fmt) · frame \(i + 1) of \(fs.count)"
-                    frames.append(await Task.detached(priority: .userInitiated) { Self.chartFrame(s.url, s.format, s.ev, s.duration, metered, iso, fit) }.value)
+                    frames.append(await Task.detached(priority: .userInitiated) {
+                        Self.chartFrame(s.url, s.format, s.ev, s.duration, metered, iso, fit, corners, light)
+                    }.value)
                 }
             }
+            var evenness: [String: Double] = [:]
+            if let g = ref.gradient { evenness["reference"] = 1 - pow(2, -(abs(g.gx) + abs(g.gy))) }
             let r = ChartReport.summary(frames, phone: phone, note: note, light: test.light, evenness: evenness)
-            var t = r.text
-            t = notes.joined(separator: "\n") + "\n(See the 'chart …' pictures in this folder.)\n\n" + t
-            if !missing.isEmpty { t = "Chart not found in: " + missing.joined(separator: ", ") + " (at the metered exposure).\n" + t }
-            text = t
-            line = missing.isEmpty ? r.plain : "Chart not found in " + missing.joined(separator: ", ")
-            passed = r.passed && missing.isEmpty
+            let lightNote = ref.gradient.map { g in
+                String(format: "Light falloff measured on the reference photo (%@ darker) and taken out of every patch.",
+                       Self.darkerSide(g, fit: fit))
+            } ?? "Light falloff not measured."
+            text = "Reference photo: chart \(ref.note).\n\(lightNote)\n\n" + r.text
+            line = r.plain
+            passed = r.passed
             csv = ChartReport.csv(frames)
         }
         try csv.write(to: folder.appendingPathComponent("results.csv"), atomically: true, encoding: .utf8)
@@ -171,13 +265,7 @@ final class BracketRun: ObservableObject {
         plain = line
         runFolder = folder
         TestStatus.set(test, passed: passed, line: line)
-        progress = "Done. Saved in Files › On My iPhone › Apparat Lab › Run \(stamp) \(test.id)"
-    }
-
-    /// A "not found" result carrying the reason (evenness −1 marks it).
-    nonisolated private static func failed(_ fmt: String, _ note: String) -> (ChartFit, Double, String)? {
-        guard let dummy = ChartFit.placeholder else { return nil }
-        return (dummy, -1, "\(fmt): chart \(note)")
+        progress = "Done. Saved in Files › On My iPhone › Apparat Lab › \(folder.lastPathComponent)"
     }
 
     nonisolated private static func writeJPEG(_ cg: CGImage, _ url: URL) {
@@ -200,12 +288,20 @@ final class BracketRun: ObservableObject {
         return Frame(format: format, evNominal: ev, exposureTime: t, iso: i, evActual: actual, patches: patches)
     }
 
-    nonisolated private static func chartFrame(_ url: URL, _ format: String, _ ev: Double, _ duration: Double, _ metered: Double, _ iso: Float, _ fit: ChartFit) -> ChartFrame {
+    /// One frame: the chart at the reference photo's position, each patch with the lamp's falloff taken out.
+    nonisolated private static func chartFrame(_ url: URL, _ format: String, _ ev: Double, _ duration: Double, _ metered: Double,
+                                               _ iso: Float, _ fit: ChartFit, _ corners: [CGPoint], _ light: [Double]) -> ChartFrame {
         let data = (try? Data(contentsOf: url)) ?? Data()
         let (t, i, actual) = exifEV(data, duration, metered, iso)
         var patches: [Variant: [(r: Double, g: Double, b: Double)]] = [:]
         for v in Variant.allCases {
-            if let img = Measure.develop(data, variant: v, longSide: 1600), let p = Chart.patches(img, fit: fit) { patches[v] = p.rgb }
+            guard let img = Measure.develop(data, variant: v, longSide: 1600) else { continue }
+            let here = fit.placed(in: img.extent, corners: corners)
+            guard let p = Chart.patches(img, fit: here) else { continue }
+            patches[v] = p.rgb.enumerated().map { k, c in
+                let f = pow(2, -light[k])
+                return (r: c.r * f, g: c.g * f, b: c.b * f)
+            }
         }
         return ChartFrame(format: format, evNominal: ev, evActual: actual, exposureTime: t, iso: i, patches: patches)
     }
@@ -215,6 +311,12 @@ final class BracketRun: ObservableObject {
         uname(&info)
         return withUnsafePointer(to: &info.machine) { $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) } }
     }
+}
+
+/// Chart.FindResult's parts, carried out of a detached task.
+struct FindResultBox {
+    var fit: ChartFit?; var note: String; var debug: CGImage?
+    init(_ fit: ChartFit?, _ note: String, _ debug: CGImage?) { self.fit = fit; self.note = note; self.debug = debug }
 }
 
 // MARK: - Home
@@ -275,20 +377,48 @@ struct TestView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if run.summary == nil && !run.running { instructions }
-                preview
-                if run.running || run.summary != nil {
-                    Text(run.progress).font(.system(size: 13, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    checks
-                }
-                controls
-                if let plain = run.plain { Text(plain).font(.callout).padding(.top, 4) }
-                if let s = run.summary {
-                    ScrollView(.horizontal) {
-                        Text(s).font(.system(size: 10, design: .monospaced)).textSelection(.enabled).padding(8)
+                switch run.phase {
+                case .setup:
+                    instructions
+                    preview
+                    if let found = checker.items.first(where: { $0.id == "found" }), test.target == .chart {
+                        Text(found.ok == true ? "Chart in view." : "Framing aid: the outline appears when the chart is in view.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                    .background(Color.white.opacity(0.06))
+                    if !run.progress.isEmpty { Text(run.progress).font(.footnote).foregroundStyle(.orange) }
+                    HStack {
+                        Toggle("Keep DNGs", isOn: $run.keepDNGs).fixedSize()
+                        Spacer()
+                        bigButton("START") { begin() }.disabled(!camera.ready)
+                    }
+                    Text("START takes one reference photo and checks it: chart, light, exposure, flicker. Then you decide.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                case .analysing:
+                    preview
+                    Text(run.progress).font(.system(size: 13, design: .monospaced))
+                case .reference:
+                    if let r = run.ref { referenceView(r) }
+                case .running:
+                    preview
+                    Text(run.progress).font(.system(size: 13, design: .monospaced))
+                case .done:
+                    Text(run.progress).font(.system(size: 13, design: .monospaced))
+                    if let plain = run.plain { Text(plain).font(.callout) }
+                    if let s = run.summary {
+                        ScrollView(.horizontal) {
+                            Text(s).font(.system(size: 10, design: .monospaced)).textSelection(.enabled).padding(8)
+                        }
+                        .background(Color.white.opacity(0.06))
+                    }
+                    HStack {
+                        if let folder = run.runFolder {
+                            Button("Share summary and results") {
+                                share = [folder.appendingPathComponent("summary.txt"), folder.appendingPathComponent("results.csv")]
+                            }
+                        }
+                        Spacer()
+                        bigButton("NEW RUN") { run.back(camera: camera); attach() }
+                    }
                 }
             }
             .padding()
@@ -296,27 +426,49 @@ struct TestView: View {
         .navigationTitle("\(test.number). \(test.title)")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { attach() }
-        .onDisappear { camera.onFrame = nil }
-        .onReceive(checker.$items) { _ in maybeTestFlicker() }
+        .onDisappear { camera.onFrame = nil; if run.phase == .reference { run.back(camera: camera) } }
         .sheet(isPresented: Binding(get: { share != nil }, set: { if !$0 { share = nil } })) {
             if let share { ShareSheet(items: share) }
         }
     }
 
-    private func attach() {
-        let c = checker
-        camera.frameInterval = test.target == .chart ? 0.5 : 0.33
-        camera.onFrame = { c.process($0) }
+    private func referenceView(_ r: Reference) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("REFERENCE PHOTO").font(.caption.weight(.semibold)).foregroundStyle(.orange)
+            if let p = r.photo { Image(uiImage: p).resizable().scaledToFit() }
+            if let q = r.squared { Image(uiImage: q).resizable().scaledToFit() }
+            ForEach(Array(r.lines.enumerated()), id: \.offset) { _, l in
+                Text(l).font(.callout).foregroundStyle(l.hasPrefix("✗") ? .orange : l.hasPrefix("!") ? .yellow : .primary)
+            }
+            Text(run.progress).font(.footnote).foregroundStyle(.secondary)
+            HStack {
+                Button("Back") { run.back(camera: camera); attach() }
+                Spacer()
+                bigButton(r.ok ? "RUN TEST" : "RUN ANYWAY") { run.runTest(test, camera: camera) }
+                    .disabled(r.fit == nil && test.target == .chart)
+            }
+            Text("The test shoots about 40 frames (2–3 minutes). Don't touch the phone or the chart.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
     }
 
-    private func maybeTestFlicker() {
-        guard !run.running, checker.readyForFlicker, checker.flicker == nil, !checker.flickerTesting else { return }
-        checker.flickerTesting = true
-        Task {
-            let f = await camera.flickerTest()
-            checker.flickerTesting = false
-            checker.setFlicker(f ?? 0)
-        }
+    private func bigButton(_ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 15, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 22).padding(.vertical, 10)
+            .background(Color.orange)
+            .foregroundStyle(.black)
+    }
+
+    private func attach() {
+        let c = checker
+        camera.frameInterval = 0.5
+        camera.onFrame = test.target == .chart ? { c.process($0) } : nil
+    }
+
+    private func begin() {
+        camera.onFrame = nil
+        run.takeReference(test, camera: camera)
     }
 
     private var instructions: some View {
@@ -344,68 +496,17 @@ struct TestView: View {
         ZStack {
             PreviewView(session: camera.session)
             GeometryReader { g in
-                if test.target == .greyCard {
-                    let side = min(g.size.width, g.size.height) * 0.2
-                    Rectangle().stroke(Color.orange, lineWidth: 2)
-                        .frame(width: side, height: side)
-                        .position(x: g.size.width / 2, y: g.size.height / 2)
-                } else if checker.quad.count == 4 {
+                if run.phase == .setup, checker.quad.count == 4 {
                     Path { p in
                         let pts = checker.quad.map { CGPoint(x: $0.x * g.size.width, y: $0.y * g.size.height) }
                         p.move(to: pts[0]); for q in pts.dropFirst() { p.addLine(to: q) }; p.closeSubpath()
                     }
-                    .stroke(checker.allPass ? Color.green : Color.orange, lineWidth: 2)
+                    .stroke(Color.green, lineWidth: 2)
                 }
             }
         }
         .aspectRatio(3.0 / 4.0, contentMode: .fit)
         .clipped()
-    }
-
-    private var checks: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("CHECKS").font(.caption.weight(.semibold)).foregroundStyle(.orange)
-            ForEach(checker.items) { item in
-                HStack(alignment: .top, spacing: 8) {
-                    Text(item.ok == true ? "✓" : item.ok == false ? "✗" : "…")
-                        .foregroundStyle(item.ok == true ? .green : item.ok == false ? .orange : .secondary)
-                        .frame(width: 16)
-                    Text(item.detail).font(.callout)
-                }
-            }
-        }
-    }
-
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 16) {
-                Toggle("Keep DNGs", isOn: $run.keepDNGs).fixedSize().disabled(run.running)
-                Spacer()
-                Button(run.running ? "RUNNING…" : (run.summary == nil ? "START" : "RUN AGAIN")) { begin() }
-                    .font(.system(size: 15, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 22).padding(.vertical, 10)
-                    .background(canStart ? Color.orange : Color.gray.opacity(0.4))
-                    .foregroundStyle(.black)
-                    .disabled(!canStart)
-            }
-            if !run.running && camera.ready && !checker.allPass && run.summary == nil {
-                Button("Start anyway (checks not passed)") { begin() }
-                    .font(.footnote)
-            }
-            if let folder = run.runFolder, !run.running {
-                Button("Share summary and results") {
-                    share = [folder.appendingPathComponent("summary.txt"), folder.appendingPathComponent("results.csv")]
-                }
-                .font(.callout)
-            }
-        }
-    }
-
-    private var canStart: Bool { camera.ready && !run.running && (checker.allPass || run.summary != nil) }
-
-    private func begin() {
-        camera.onFrame = nil
-        run.start(test, camera: camera, hint: checker.quad) { attach() }
     }
 }
 

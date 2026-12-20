@@ -42,6 +42,25 @@ struct ChartFit {
     var gapPoints: [CGPoint]
     var gridScore: Double
 
+    /// The corners as fractions of an image's extent (y up), to carry the chart's position from the
+    /// reference photo to every frame of the bracket (same framing on the tripod, any resolution).
+    func normalised(in e: CGRect) -> [CGPoint] {
+        [topLeft, topRight, bottomRight, bottomLeft].map { CGPoint(x: ($0.x - e.minX) / e.width, y: ($0.y - e.minY) / e.height) }
+    }
+    func placed(in e: CGRect, corners n: [CGPoint]) -> ChartFit {
+        let c = n.map { CGPoint(x: e.minX + $0.x * e.width, y: e.minY + $0.y * e.height) }
+        return ChartFit(topLeft: c[0], topRight: c[1], bottomRight: c[2], bottomLeft: c[3],
+                        boxes: boxes, gapPoints: gapPoints, gridScore: gridScore)
+    }
+
+    /// The light at each patch relative to the chart's centre (stops), from a light gradient measured
+    /// across the squared-up chart: dividing a patch by 2^value takes the lamp's falloff out.
+    func lightAtPatches(_ g: (gx: Double, gy: Double)) -> [Double] {
+        boxes.map { b in
+            g.gx * (Double(b.midX) / Double(ColorChecker.width) - 0.5) + g.gy * (Double(b.midY) / Double(ColorChecker.height) - 0.5)
+        }
+    }
+
     /// Stands in for "no chart" where a fit value is required (never measured with).
     static let placeholder: ChartFit? = ChartFit(topLeft: .zero, topRight: .zero, bottomRight: .zero, bottomLeft: .zero,
                                                  boxes: [], gapPoints: [], gridScore: 0)
