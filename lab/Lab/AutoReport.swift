@@ -7,7 +7,9 @@ struct AutoFrame {
     var exposureTime: Double
     var iso: Double
     var baselineExposure: Double          // the DNG's own (ProRAW: how much darker the scene was than the data)
+    var shadowBias: Double                // Core Image's automatic black point for this photo
     var patches: [(r: Double, g: Double, b: Double)]?
+    var noBias: [(r: Double, g: Double, b: Double)]?   // the same, with shadow bias 0
 }
 
 /// Test 3's report: per exposure bias, ProRAW against the sensor RAW of the same moment.
@@ -61,6 +63,15 @@ enum AutoReport {
                             p.baseline, p.sensorBaseline, -log2(max(p.a, 1e-9)), p.floorShare * 100, p.darkGrey, p.black))
         }
         t.append("")
+        t.append("Greys against the chart's own values (stops, each frame scaled to its mid grey; 0 = exactly the chart):")
+        t.append("  format       bias   shadow bias   light grey  dark grey  black   |  shadow bias 0: dark grey  black")
+        for f in frames.sorted(by: { ($0.format, -$0.bias) < ($1.format, -$1.bias) }) {
+            guard let g = vsChart(f.patches) else { continue }
+            var line = String(format: "  %-11@  %+4.1f   %8.4f      %+5.2f      %+5.2f     %+5.2f", f.format, f.bias, f.shadowBias, g[1], g[4], g[5])
+            if let n = vsChart(f.noBias) { line += String(format: "   |                %+5.2f     %+5.2f", n[4], n[5]) }
+            t.append(line)
+        }
+        t.append("")
         t.append("darker by: how much darker iOS recorded the ProRAW data than the sensor RAW (Apparat adds it back in the develop).")
         t.append("floor: ProRAW = a × sensor RAW + floor over all unclipped patches; the share of ProRAW's mid grey is what lifts its shadows.")
         let plain: String
@@ -71,13 +82,27 @@ enum AutoReport {
         return (t.joined(separator: "\n") + "\n", plain, ps.count >= 2)
     }
 
+    /// The six greys (white → black) vs the chart's reference, in stops, normalised at neutral 5.
+    static func vsChart(_ p: [(r: Double, g: Double, b: Double)]?) -> [Double]? {
+        guard let p, p.count == 24 else { return nil }
+        func refY(_ k: Int) -> Double {
+            let L = ColorChecker.lab[k].L, f = (L + 16) / 116
+            return L > 8 ? f * f * f : L / 903.3
+        }
+        let mid = Y(p[21]), refMid = refY(21)
+        guard mid > 0 else { return nil }
+        return (18..<24).map { k in log2(max(Y(p[k]) / mid, 1e-6) / (refY(k) / refMid)) }
+    }
+
     static func csv(_ frames: [AutoFrame]) -> String {
-        var lines = ["format,bias,exposure_time,iso,baseline_exposure,patch,name,R,G,B"]
+        var lines = ["format,develop,bias,exposure_time,iso,baseline_exposure,shadow_bias,patch,name,R,G,B"]
         for f in frames {
-            guard let p = f.patches else { continue }
-            for i in 0..<p.count {
-                lines.append(String(format: "%@,%.1f,%.6f,%.0f,%.4f,%d,%@,%.6f,%.6f,%.6f", f.format, f.bias, f.exposureTime, f.iso,
-                                    f.baselineExposure, i + 1, ColorChecker.names[i], p[i].r, p[i].g, p[i].b))
+            for (dev, pp) in [("flat", f.patches), ("flat shadow bias 0", f.noBias)] {
+                guard let p = pp else { continue }
+                for i in 0..<p.count {
+                    lines.append(String(format: "%@,%@,%.1f,%.6f,%.0f,%.4f,%.5f,%d,%@,%.6f,%.6f,%.6f", f.format, dev, f.bias, f.exposureTime, f.iso,
+                                        f.baselineExposure, f.shadowBias, i + 1, ColorChecker.names[i], p[i].r, p[i].g, p[i].b))
+                }
             }
         }
         return lines.joined(separator: "\n") + "\n"

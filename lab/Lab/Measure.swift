@@ -46,7 +46,8 @@ enum Measure {
     /// Linear, unclamped (Core Image's working space).
     /// A develop of a DNG, `longSide` pixels on its long side (same size → same geometry for every
     /// frame of a format). Linear, unclamped.
-    static func develop(_ data: Data, variant: Variant, longSide: CGFloat = 1200) -> CIImage? {
+    /// `shadowBias`: nil keeps Core Image's own (estimated per photo); a value overrides it.
+    static func develop(_ data: Data, variant: Variant, longSide: CGFloat = 1200, shadowBias: Float? = nil) -> CIImage? {
         guard let raw = CIRAWFilter(imageData: data, identifierHint: nil) else { return nil }
         let native = raw.nativeSize
         guard native.width > 0, native.height > 0 else { return nil }
@@ -67,6 +68,7 @@ enum Measure {
             raw.baselineExposure = 0
             raw.localToneMapAmount = 1
         }
+        if let s = shadowBias { raw.shadowBias = s }
         return raw.outputImage
     }
 

@@ -59,6 +59,7 @@ final class BracketRun: ObservableObject {
     func takeReference(_ test: LabTest, camera: CameraEngine) {
         guard phase == .setup || phase == .reference || phase == .done else { return }
         phase = .analysing
+        discardUnusedReference()
         summary = nil; plain = nil; runFolder = nil; ref = nil
         UIApplication.shared.isIdleTimerDisabled = true
         Task {
@@ -74,8 +75,16 @@ final class BracketRun: ObservableObject {
         }
     }
 
+    /// A reference photo that wasn't run: its folder goes (2026-12-20: every START left one behind).
+    private func discardUnusedReference() {
+        guard let r = ref else { return }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: r.folder.appendingPathComponent("results.csv").path) { try? fm.removeItem(at: r.folder) }
+    }
+
     func back(camera: CameraEngine) {
         camera.unlock()
+        discardUnusedReference()
         ref = nil
         phase = .setup
     }
@@ -331,17 +340,19 @@ final class BracketRun: ObservableObject {
                                               _ fit: ChartFit, _ corners: [CGPoint], _ light: [Double]) -> AutoFrame {
         let data = (try? Data(contentsOf: url)) ?? Data()
         let ex = Measure.exif(data)
-        let baseline = CIRAWFilter(imageData: data, identifierHint: nil).map { Double($0.baselineExposure) } ?? 0
-        var patches: [(r: Double, g: Double, b: Double)]? = nil
-        if let img = Measure.develop(data, variant: .flat, longSide: 1600),
-           let p = Chart.patches(img, fit: fit.placed(in: img.extent, corners: corners)) {
-            patches = p.rgb.enumerated().map { k, c in
+        let probe = CIRAWFilter(imageData: data, identifierHint: nil)
+        let baseline = probe.map { Double($0.baselineExposure) } ?? 0
+        let shadowBias = probe.map { Double($0.shadowBias) } ?? 0
+        func measure(_ noBias: Bool) -> [(r: Double, g: Double, b: Double)]? {
+            guard let img = Measure.develop(data, variant: .flat, longSide: 1600, shadowBias: noBias ? 0 : nil),
+                  let p = Chart.patches(img, fit: fit.placed(in: img.extent, corners: corners)) else { return nil }
+            return p.rgb.enumerated().map { k, c in
                 let f = pow(2, -light[k])
                 return (r: c.r * f, g: c.g * f, b: c.b * f)
             }
         }
         return AutoFrame(format: format, bias: Double(bias), exposureTime: ex?.time ?? t, iso: ex?.iso ?? Double(iso),
-                         baselineExposure: baseline, patches: patches)
+                         baselineExposure: baseline, shadowBias: shadowBias, patches: measure(false), noBias: measure(true))
     }
 
     nonisolated private static func writeJPEG(_ cg: CGImage, _ url: URL) {
