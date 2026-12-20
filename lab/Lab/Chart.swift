@@ -41,6 +41,10 @@ struct ChartFit {
     /// The gaps' crossing points between patches (black card), for the evenness check.
     var gapPoints: [CGPoint]
     var gridScore: Double
+
+    /// Stands in for "no chart" where a fit value is required (never measured with).
+    static let placeholder: ChartFit? = ChartFit(topLeft: .zero, topRight: .zero, bottomRight: .zero, bottomLeft: .zero,
+                                                 boxes: [], gapPoints: [], gridScore: 0)
 }
 
 enum Chart {
@@ -48,45 +52,151 @@ enum Chart {
 
     // MARK: Find
 
-    /// Finds the chart in an image: the card's rectangle, then the patch grid, then which way up it
-    /// is (the neutral row: low colour, white → black). Nil when it isn't recognised.
-    static func find(in image: CIImage) -> ChartFit? {
+    /// The result of looking for the chart, with how it went (for the summary) and, when asked, a
+    /// picture of what was seen: candidate rectangles orange, the chosen one green.
+    struct FindResult { var fit: ChartFit?; var note: String; var debug: CGImage? }
+
+    static func find(in image: CIImage) -> ChartFit? { find(in: image, hint: nil, debug: false).fit }
+
+    /// Finds the chart: the card's rectangle (searched in an ordinary 8-bit picture at a normal
+    /// brightness, as the screen would show it), then the patch grid, then which way up it is (the
+    /// neutral row: low colour, white → black). `hint`: the chart's corners from the live view
+    /// (normalised, origin top left), used to search around and, if needed, as the corners themselves.
+    static func find(in image: CIImage, hint: [CGPoint]?, debug: Bool) -> FindResult {
         let e = image.extent
-        guard e.width > 16, e.height > 16 else { return nil }
+        guard e.width > 16, e.height > 16 else { return FindResult(fit: nil, note: "empty image", debug: nil) }
         let scale = min(1, 1000 / max(e.width, e.height))
-        let small = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let req = VNDetectRectanglesRequest()
-        req.minimumAspectRatio = 0.62
-        req.maximumAspectRatio = 0.9
-        req.minimumSize = 0.15
-        req.quadratureTolerance = 25
-        req.minimumConfidence = 0.4
-        req.maximumObservations = 8
-        let handler = VNImageRequestHandler(ciImage: small, options: [:])
-        guard (try? handler.perform([req])) != nil, let results = req.results, !results.isEmpty else { return nil }
+        let small = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+                         .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = visionPicture(small) else { return FindResult(fit: nil, note: "couldn't render the picture", debug: nil) }
         let sw = small.extent.width, sh = small.extent.height
         func pt(_ p: CGPoint) -> CGPoint { CGPoint(x: e.minX + p.x * sw / scale, y: e.minY + p.y * sh / scale) }
-        // Largest candidates first; the first one whose grid and neutral row check out wins.
-        let sorted = results.sorted { area($0) > area($1) }
-        for obs in sorted.prefix(4) {
-            var tl = pt(obs.topLeft), tr = pt(obs.topRight), br = pt(obs.bottomRight), bl = pt(obs.bottomLeft)
-            if dist(tl, bl) > dist(tl, tr) {            // standing upright: turn so the long side is on top
-                (tl, tr, br, bl) = (bl, tl, tr, br)
-            }
-            let ratio = min(dist(tl, tr), dist(tl, bl)) / max(dist(tl, tr), dist(tl, bl), 1)
-            guard abs(Double(ratio) - ColorChecker.aspect) < 0.12 else { continue }
-            for flipped in [false, true] {
-                let c = flipped ? (tr: bl, tl: br, br: tl, bl: tr) : (tr: tr, tl: tl, br: br, bl: bl)
-                guard let canon = canonical(image, tl: c.tl, tr: c.tr, br: c.br, bl: c.bl),
-                      let px = render(canon) else { continue }
-                guard let grid = fitGrid(px) else { continue }
-                if neutralRowOK(px, boxes: grid.boxes) {
-                    return ChartFit(topLeft: c.tl, topRight: c.tr, bottomRight: c.br, bottomLeft: c.bl,
-                                    boxes: grid.boxes, gapPoints: grid.gaps, gridScore: grid.score)
+        let hintPts: [CGPoint]? = hint.flatMap { h in h.count == 4 ? h.map { CGPoint(x: e.minX + $0.x * e.width, y: e.minY + (1 - $0.y) * e.height) } : nil }
+
+        var candidates: [[CGPoint]] = []
+        var reasons: [String] = []
+        func detect(roi: CGRect?) -> [VNRectangleObservation] {
+            let req = VNDetectRectanglesRequest()
+            req.minimumAspectRatio = 0.6
+            req.maximumAspectRatio = 0.92
+            req.minimumSize = roi == nil ? 0.15 : 0.3
+            req.quadratureTolerance = 30
+            req.minimumConfidence = 0.3
+            req.maximumObservations = 10
+            if let roi { req.regionOfInterest = roi }
+            let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+            guard (try? handler.perform([req])) != nil else { return [] }
+            return (req.results ?? []).sorted { area($0) > area($1) }
+        }
+        func tryObservations(_ obs: [VNRectangleObservation], roi: CGRect?) -> ChartFit? {
+            for o in obs.prefix(5) {
+                // Observations in a region of interest are relative to that region.
+                func full(_ p: CGPoint) -> CGPoint {
+                    guard let r = roi else { return p }
+                    return CGPoint(x: r.minX + p.x * r.width, y: r.minY + p.y * r.height)
                 }
+                let q = [o.topLeft, o.topRight, o.bottomRight, o.bottomLeft].map { pt(full($0)) }
+                candidates.append(q)
+                let (fit, why) = tryQuad(image, q)
+                if let fit { return fit }
+                reasons.append(why)
+            }
+            return nil
+        }
+
+        var fit: ChartFit? = nil
+        var note = ""
+        let all = detect(roi: nil)
+        if let f = tryObservations(all, roi: nil) { fit = f; note = "found by its rectangle" }
+        if fit == nil, let h = hintPts {
+            let xs = h.map { ($0.x - e.minX) / e.width }, ys = h.map { ($0.y - e.minY) / e.height }
+            var roi = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+            roi = roi.insetBy(dx: -roi.width * 0.15, dy: -roi.height * 0.15).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            if let f = tryObservations(detect(roi: roi), roi: roi) { fit = f; note = "found by its rectangle, around where the live view saw it" }
+            if fit == nil {
+                candidates.append(h)
+                let (f, why) = tryQuad(image, h)
+                if let f { fit = f; note = "placed where the live view saw it (no rectangle found in the photo)" } else { reasons.append("live-view position: " + why) }
             }
         }
-        return nil
+        if fit == nil {
+            note = all.isEmpty && hintPts == nil ? "no rectangle found" : "not recognised: " + (reasons.isEmpty ? "no rectangle found" : Array(Set(reasons)).joined(separator: "; "))
+        }
+        let pic = debug ? debugPicture(cg, candidates: candidates, chosen: fit.map { [$0.topLeft, $0.topRight, $0.bottomRight, $0.bottomLeft] },
+                                        toPicture: { CGPoint(x: ($0.x - e.minX) * scale, y: ($0.y - e.minY) * scale) }) : nil
+        return FindResult(fit: fit, note: note, debug: pic)
+    }
+
+    /// Four corners (image coordinates, any order around) → a chart fit, or why not.
+    private static func tryQuad(_ image: CIImage, _ q: [CGPoint]) -> (ChartFit?, String) {
+        var tl = q[0], tr = q[1], br = q[2], bl = q[3]
+        if dist(tl, bl) > dist(tl, tr) { (tl, tr, br, bl) = (bl, tl, tr, br) }   // long side on top
+        let ratio = Double(min(dist(tl, tr), dist(tl, bl)) / max(dist(tl, tr), dist(tl, bl), 1))
+        guard abs(ratio - ColorChecker.aspect) < 0.14 else { return (nil, String(format: "wrong shape (%.2f, chart %.2f)", ratio, ColorChecker.aspect)) }
+        var why = "patch grid not found"
+        for flipped in [false, true] {
+            let c = flipped ? (tr: bl, tl: br, br: tl, bl: tr) : (tr: tr, tl: tl, br: br, bl: bl)
+            guard let canon = canonical(image, tl: c.tl, tr: c.tr, br: c.br, bl: c.bl), let px = render(canon) else { continue }
+            guard let grid = fitGrid(px) else { continue }
+            if neutralRowOK(px, boxes: grid.boxes) {
+                return (ChartFit(topLeft: c.tl, topRight: c.tr, bottomRight: c.br, bottomLeft: c.bl,
+                                 boxes: grid.boxes, gapPoints: grid.gaps, gridScore: grid.score), "")
+            }
+            why = "grey row not found"
+        }
+        return (nil, why)
+    }
+
+    /// An ordinary 8-bit sRGB picture at a normal brightness (average about 18 % grey), for Vision.
+    private static func visionPicture(_ small: CIImage) -> CGImage? {
+        let ext = small.extent
+        let avg = CIFilter.areaAverage()
+        avg.inputImage = small
+        avg.extent = ext
+        var px = [Float](repeating: 0, count: 4)
+        if let a = avg.outputImage {
+            context.render(a, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        }
+        let y = Double(0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2])
+        let gain = y > 1e-6 ? min(max(0.18 / y, 1.0 / 16), 64) : 1
+        let bright = small.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: CGFloat(gain), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: CGFloat(gain), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(gain), w: 0)])
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return context.createCGImage(bright, from: ext, format: .RGBA8, colorSpace: srgb)
+    }
+
+    /// The picture Vision saw, with the candidate rectangles (orange) and the chosen chart (green).
+    private static func debugPicture(_ cg: CGImage, candidates: [[CGPoint]], chosen: [CGPoint]?, toPicture: (CGPoint) -> CGPoint) -> CGImage? {
+        let w = cg.width, h = cg.height
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))      // CGContext: origin bottom left, like Core Image
+        func stroke(_ q: [CGPoint], _ color: CGColor, _ width: CGFloat) {
+            let p = q.map(toPicture)
+            ctx.setStrokeColor(color); ctx.setLineWidth(width)
+            ctx.move(to: p[0]); for x in p.dropFirst() { ctx.addLine(to: x) }; ctx.closePath(); ctx.strokePath()
+        }
+        for q in candidates where q.count == 4 { stroke(q, CGColor(red: 1, green: 0.5, blue: 0, alpha: 1), 2) }
+        if let c = chosen { stroke(c, CGColor(red: 0, green: 1, blue: 0.3, alpha: 1), 4) }
+        return ctx.makeImage()
+    }
+
+    /// The squared-up chart with its 24 patch boxes (for the Run folder).
+    static func debugChart(_ image: CIImage, fit: ChartFit) -> CGImage? {
+        guard let canon = canonical(image, fit: fit), let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = visionPicture(canon) else { return nil }
+        let w = cg.width, h = cg.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setStrokeColor(CGColor(red: 0, green: 1, blue: 0.3, alpha: 1)); ctx.setLineWidth(2)
+        for b in fit.boxes {    // boxes are top-left origin; the context is bottom-left
+            ctx.stroke(CGRect(x: b.minX, y: CGFloat(h) - b.maxY, width: b.width, height: b.height))
+        }
+        return ctx.makeImage()
     }
 
     private static func area(_ o: VNRectangleObservation) -> CGFloat {

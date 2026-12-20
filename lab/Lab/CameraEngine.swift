@@ -62,6 +62,9 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         session.addInput(input)
         session.addOutput(photoOutput)
+        // Photos upright like the preview (the DNG's orientation tag), so the chart's position in the
+        // live view carries over to the photos.
+        if let c = photoOutput.connection(with: .video), c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
         videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: videoQueue)

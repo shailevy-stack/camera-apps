@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import UIKit
+import ImageIO
 
 @main
 struct LabApp: App {
@@ -33,7 +34,11 @@ final class BracketRun: ObservableObject {
 
     private struct Shot { var format: String; var ev: Double; var duration: Double; var url: URL }
 
-    func start(_ test: LabTest, camera: CameraEngine, done: @escaping () -> Void) {
+    /// The chart's corners in the live view when START was pressed (normalised, origin top left).
+    private var hint: [CGPoint]?
+
+    func start(_ test: LabTest, camera: CameraEngine, hint: [CGPoint]? = nil, done: @escaping () -> Void) {
+        self.hint = hint?.count == 4 ? hint : nil
         guard !running else { return }
         running = true
         summary = nil; plain = nil; runFolder = nil
@@ -116,20 +121,33 @@ final class BracketRun: ObservableObject {
             var frames: [ChartFrame] = []
             var evenness: [String: Double] = [:]
             var missing: [String] = []
+            var notes: [String] = []
+            let hint = self.hint
             for fmt in ["sensor RAW", "ProRAW"] {
                 let fs = shots.filter { $0.format == fmt }
                 guard let ref = fs.min(by: { abs($0.ev) < abs($1.ev) }) else { continue }
                 progress = "Finding the chart (\(fmt))…"
-                let found = await Task.detached(priority: .userInitiated) { () -> (ChartFit, Double)? in
+                let pictureBase = folder.appendingPathComponent("chart " + fmt)
+                let found = await Task.detached(priority: .userInitiated) { () -> (ChartFit, Double, String)? in
                     guard let data = try? Data(contentsOf: ref.url) else { return nil }
-                    for v in [Variant.flat, .apparat] {
-                        guard let img = Measure.develop(data, variant: v, longSide: 1600), let fit = Chart.find(in: img) else { continue }
+                    var lastNote = "couldn't read the DNG"
+                    for v in [Variant.apparat, .flat] {
+                        guard let img = Measure.develop(data, variant: v, longSide: 1600) else { continue }
+                        let r = Chart.find(in: img, hint: hint, debug: true)
+                        if let pic = r.debug { Self.writeJPEG(pic, pictureBase.appendingPathExtension("jpg")) }
+                        lastNote = r.note
+                        guard let fit = r.fit else { continue }
+                        if let sq = Chart.debugChart(img, fit: fit) { Self.writeJPEG(sq, URL(fileURLWithPath: pictureBase.path + " squared.jpg")) }
                         let ev = Chart.canonical(img, fit: fit).flatMap(Chart.render).map { Chart.evenness($0, fit: fit) } ?? 1
-                        return (fit, ev)
+                        return (fit, ev, "\(fmt): chart \(r.note) (\(v.rawValue) develop)")
                     }
-                    return nil
+                    return Self.failed(fmt, lastNote)
                 }.value
-                guard let hit = found else { missing.append(fmt); continue }
+                guard let hit = found, hit.1 >= 0 else {
+                    if let f = found { notes.append(f.2) }
+                    missing.append(fmt); continue
+                }
+                notes.append(hit.2)
                 let fit = hit.0
                 evenness[fmt] = hit.1
                 for (i, s) in fs.enumerated() {
@@ -139,7 +157,8 @@ final class BracketRun: ObservableObject {
             }
             let r = ChartReport.summary(frames, phone: phone, note: note, light: test.light, evenness: evenness)
             var t = r.text
-            if !missing.isEmpty { t = "Chart not found in: " + missing.joined(separator: ", ") + " (at the metered exposure).\n\n" + t }
+            t = notes.joined(separator: "\n") + "\n(See the 'chart …' pictures in this folder.)\n\n" + t
+            if !missing.isEmpty { t = "Chart not found in: " + missing.joined(separator: ", ") + " (at the metered exposure).\n" + t }
             text = t
             line = missing.isEmpty ? r.plain : "Chart not found in " + missing.joined(separator: ", ")
             passed = r.passed && missing.isEmpty
@@ -153,6 +172,18 @@ final class BracketRun: ObservableObject {
         runFolder = folder
         TestStatus.set(test, passed: passed, line: line)
         progress = "Done. Saved in Files › On My iPhone › Apparat Lab › Run \(stamp) \(test.id)"
+    }
+
+    /// A "not found" result carrying the reason (evenness −1 marks it).
+    nonisolated private static func failed(_ fmt: String, _ note: String) -> (ChartFit, Double, String)? {
+        guard let dummy = ChartFit.placeholder else { return nil }
+        return (dummy, -1, "\(fmt): chart \(note)")
+    }
+
+    nonisolated private static func writeJPEG(_ cg: CGImage, _ url: URL) {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        CGImageDestinationFinalize(dest)
     }
 
     nonisolated private static func exifEV(_ data: Data, _ duration: Double, _ metered: Double, _ iso: Float) -> (Double, Double, Double) {
@@ -374,7 +405,7 @@ struct TestView: View {
 
     private func begin() {
         camera.onFrame = nil
-        run.start(test, camera: camera) { attach() }
+        run.start(test, camera: camera, hint: checker.quad) { attach() }
     }
 }
 
