@@ -32,6 +32,11 @@ final class CameraController: NSObject, ObservableObject {
     /// Where the face that focus follows sits, in portrait image coords (0...1, top-left); nil = no face
     /// in charge (none found, a tap chose the spot, or Face detection off). The focus square follows it.
     @Published private(set) var facePoint: CGPoint?
+    /// ISO / shutter / WB frozen with the dial's lock (Shai, 2026-12-22): manual at the value auto was on.
+    /// Moving the dial makes it a plain manual setting; the lock again (or AUTO) goes back to auto.
+    @Published private(set) var locked: Set<Param> = []
+    /// WB lock: the exact gains auto WB was on (its tint too, which the kelvin dial can't hold).
+    private var wbLockGains: [Float]?
     @Published private(set) var iso: Float = 100
     @Published private(set) var shutter: Double = 1.0 / 125
     @Published private(set) var temperature: Float = 5500
@@ -163,6 +168,7 @@ final class CameraController: NSObject, ObservableObject {
         var temperature: Float = 5500
         var lensPosition: Float = 0.5
         var evBias: Float = 0
+        var wbGains: [Float]? = nil
     }
 
     private let session = AVCaptureSession()
@@ -561,6 +567,7 @@ final class CameraController: NSObject, ObservableObject {
             configureVideoConnection()
             configureMetadata()
             session.commitConfiguration()
+            configureMetadata()          // again once committed: the new camera's face type is available now
             publishDeviceRanges()
             applyManual(force: true)
         }
@@ -642,6 +649,8 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func setAuto(_ p: Param) {
+        locked.remove(p)
+        if p == .wb { wbLockGains = nil }
         switch p {
         case .iso: isoAuto = true
         case .shutter: shutterAuto = true
@@ -653,6 +662,8 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func setManual(_ p: Param, value: Double) {
+        locked.remove(p)                                 // a dial move: plain manual from here
+        if p == .wb { wbLockGains = nil }
         switch p {
         case .iso: iso = Float(value).clamped(to: isoRange); isoAuto = false
         case .shutter: shutter = value.clamped(to: shutterRange); shutterAuto = false
@@ -661,6 +672,28 @@ final class CameraController: NSObject, ObservableObject {
         case .ev: evBias = Float(value).clamped(to: evRange)
         }
         pushState()
+    }
+
+    /// The dial's lock: auto → frozen at the current value; frozen or manual → auto.
+    func toggleLock(_ p: Param) {
+        guard p == .iso || p == .shutter || p == .wb else { return }
+        if !isAuto(p) { setAuto(p); return }
+        switch p {
+        case .iso: setManual(.iso, value: Double(iso))
+        case .shutter: setManual(.shutter, value: shutter)
+        default:
+            setManual(.wb, value: Double(temperature))
+            sessionQueue.async { [self] in
+                guard let d = device else { return }
+                let g = d.deviceWhiteBalanceGains
+                DispatchQueue.main.async {
+                    guard !self.wbAuto else { return }
+                    self.wbLockGains = [g.redGain, g.greenGain, g.blueGain]
+                    self.pushState()
+                }
+            }
+        }
+        locked.insert(p)
     }
 
     /// One click = 1/3 stop (ISO, shutter, EV), 100 K (WB), 0.01 (focus).
@@ -727,7 +760,7 @@ final class CameraController: NSObject, ObservableObject {
     private func pushState() {
         let m = ManualState(isoAuto: isoAuto, shutterAuto: shutterAuto, wbAuto: wbAuto, focusAuto: focusAuto,
                             iso: iso, shutter: shutter, temperature: temperature,
-                            lensPosition: lensPosition, evBias: evBias)
+                            lensPosition: lensPosition, evBias: evBias, wbGains: wbAuto ? nil : wbLockGains)
         sessionQueue.async { [self] in
             let old = manual
             manual = m
@@ -749,6 +782,7 @@ final class CameraController: NSObject, ObservableObject {
             || (!m.isoAuto && old!.iso != m.iso) || (!m.shutterAuto && old!.shutter != m.shutter)
             || old!.evBias != m.evBias
         let wbChanged = force || old == nil || old!.wbAuto != m.wbAuto || (!m.wbAuto && old!.temperature != m.temperature)
+            || old!.wbGains != m.wbGains
         let focusChanged = force || old == nil || old!.focusAuto != m.focusAuto || (!m.focusAuto && old!.lensPosition != m.lensPosition)
 
         if exposureChanged {
@@ -770,6 +804,13 @@ final class CameraController: NSObject, ObservableObject {
         if wbChanged {
             if m.wbAuto {
                 if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }
+            } else if let lockGains = m.wbGains, d.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                // Locked: exactly where auto WB was.
+                let maxGain = d.maxWhiteBalanceGain
+                let g = AVCaptureDevice.WhiteBalanceGains(redGain: lockGains[0].clamped(to: 1...maxGain),
+                                                          greenGain: lockGains[1].clamped(to: 1...maxGain),
+                                                          blueGain: lockGains[2].clamped(to: 1...maxGain))
+                d.setWhiteBalanceModeLocked(with: g, completionHandler: nil)
             } else if d.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
                 let tt = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: m.temperature, tint: 0)
                 var g = d.deviceWhiteBalanceGains(for: tt)
@@ -835,6 +876,7 @@ final class CameraController: NSObject, ObservableObject {
         guard session.outputs.contains(metadataOutput) else { return }
         let faces = facesOn && metadataOutput.availableMetadataObjectTypes.contains(.face)
         metadataOutput.metadataObjectTypes = faces ? [.face] : []
+        MatchDebug.log("face: detection \(faces ? "on" : "off") · asked \(facesOn) · camera offers faces \(metadataOutput.availableMetadataObjectTypes.contains(.face))")
         if let c = metadataOutput.connection(with: .metadata), c.isVideoMirroringSupported {
             c.automaticallyAdjustsVideoMirroring = false
             c.isVideoMirrored = false
@@ -858,6 +900,7 @@ final class CameraController: NSObject, ObservableObject {
 
     /// sessionQueue: the face is gone (or face detection off): focus back on the centre.
     private func dropFace() {
+        if followedFace != nil { MatchDebug.log("face: lost, focus back to the centre") }
         followedFace = nil
         focusSpot = nil
         pointFocus(at: CGPoint(x: 0.5, y: 0.5))
@@ -907,6 +950,7 @@ final class CameraController: NSObject, ObservableObject {
         let poi = isFront ? CGPoint(x: q.y, y: q.x) : CGPoint(x: q.y, y: 1 - q.x)
         sessionQueue.async { [self] in
             // A tap wins over faces until the next lens switch.
+            if facesOn, !tapChoseSpot { MatchDebug.log("face: a tap chose the spot, faces wait for the next lens switch") }
             tapChoseSpot = true
             focusSpot = poi
             followedFace = nil
@@ -1220,9 +1264,13 @@ final class CameraController: NSObject, ObservableObject {
             }
             return (param, isAuto(param), value)
         }
+        let lockedBefore = locked, gainsBefore = wbLockGains
         restoreAfterQuickShot = { [weak self] in
             guard let self else { return }
             for (param, auto, value) in before { auto ? self.setAuto(param) : self.setManual(param, value: value) }
+            self.locked = lockedBefore
+            self.wbLockGains = gainsBefore
+            self.pushState()
         }
         for param in Param.allCases { setAuto(param) }
         focusAndExpose(atPortraitPoint: p)
@@ -1793,6 +1841,7 @@ extension CameraController: AVCaptureMetadataOutputObjectsDelegate {
         lastFaceSeen = Date()
         let c = CGPoint(x: face.bounds.midX, y: face.bounds.midY)
         if let f = followedFace, hypot(c.x - f.x, c.y - f.y) < 0.015 { return }   // small moves: leave it
+        if followedFace == nil { MatchDebug.log(String(format: "face: following (%.2f, %.2f)", c.x, c.y)) }
         followedFace = c
         focusSpot = c
         pointFocus(at: c)

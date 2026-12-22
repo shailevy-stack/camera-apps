@@ -33,6 +33,9 @@ struct CameraView: View {
     private var display: DisplayMode { DisplayMode(rawValue: displayRaw) ?? .grid }
     /// The first-launch guide (Shai, 2026-12-17): over the real screen; again after every update.
     @State private var showGuide = false
+    /// How the phone is held (Shai, 2026-12-22): the level, the focus square's readouts and the drags
+    /// on the viewfinder all turn with it.
+    @StateObject private var motion = LevelMotion()
 
     var body: some View {
         ZStack {
@@ -52,7 +55,11 @@ struct CameraView: View {
                         camera.quickShot(atPortraitPoint: imagePoint)
                         focusMark = viewPoint
                         markTick += 1
-                    }, onPan: { began, ended, t in
+                    }, onPan: { began, ended, screen in
+                        // In the frame the phone is held in: "up" and "right" as the holder sees them.
+                        let a = motion.turn * .pi / 180
+                        let t = CGSize(width: screen.width * cos(a) + screen.height * sin(a),
+                                       height: -screen.width * sin(a) + screen.height * cos(a))
                         if began { dragDecided = false; evDragStart = nil; wbDragStart = nil }
                         if !dragDecided, max(abs(t.width), abs(t.height)) > 8 {
                             dragDecided = true
@@ -76,7 +83,7 @@ struct CameraView: View {
                                       lutName: lookName)
                         .allowsHitTesting(false)
                     if display.showsLevel {
-                        LevelOverlay()
+                        LevelOverlay(motion: motion)
                             .allowsHitTesting(false)
                     }
                     // Always on (Shai, 2026-12-14): where focus really is — the centre, or the face focus
@@ -92,6 +99,8 @@ struct CameraView: View {
                                      kelvin: Int((camera.temperature / 50).rounded()) * 50,
                                      showWB: wbDragStart != nil || !camera.wbAuto,
                                      focusing: camera.isFocusing)
+                            .rotationEffect(.degrees(motion.turn))   // readouts stay upright for the holder
+                            .animation(.easeInOut(duration: 0.25), value: motion.turn)
                             .guideAnchor("focus")
                             .position(p)
                             .animation(.easeOut(duration: 0.18), value: camera.facePoint)
@@ -251,6 +260,7 @@ struct CameraView: View {
             if GuideGate.due(ApparatGuide.seenKey) { showGuide = true }
         }
         .onAppear {
+            motion.start()
             if edits.selectedLook.isEmpty {        // first run: carry over the LUT chosen before looks existed
                 edits.selectedLook = luts.selectedID.map { "l:\($0)" } ?? "none"
             }
@@ -777,7 +787,12 @@ private struct InfoStrip: View {
                         HStack(spacing: 4) {
                             CapsLabel(text: p.title)
                                 .lineLimit(1).minimumScaleFactor(0.7)
-                            Circle().fill(manual ? Theme.accent : Color.clear).frame(width: 4, height: 4)
+                            if camera.locked.contains(p) {
+                                Image(systemName: "lock.fill").font(.system(size: 7, weight: .semibold))
+                                    .foregroundStyle(Theme.accent)
+                            } else {
+                                Circle().fill(manual ? Theme.accent : Color.clear).frame(width: 4, height: 4)
+                            }
                         }
                         Text(camera.valueLabel(p))
                             .font(.system(size: 17, weight: .light).monospacedDigit())
@@ -819,6 +834,21 @@ private struct ParamDial: View {
                     .overlay(Capsule().stroke(camera.isAuto(param) ? Color.clear : Color(hex: 0x333333)))
             }
             .buttonStyle(BareButtonStyle())
+
+            // Lock (Shai, 2026-12-22): freeze ISO / shutter / WB where auto is right now; again → AUTO.
+            if param == .iso || param == .shutter || param == .wb {
+                let isLocked = camera.locked.contains(param)
+                Button { camera.toggleLock(param) } label: {
+                    Image(systemName: isLocked ? "lock.fill" : "lock.open")
+                        .font(.system(size: 13, weight: .light))
+                        .foregroundStyle(isLocked ? Theme.bg : Color(hex: 0xBDBDBD))
+                        .frame(width: 34, height: 30)
+                        .background(isLocked ? Theme.accent : Color.clear, in: Capsule())
+                        .overlay(Capsule().stroke(isLocked ? Color.clear : Color(hex: 0x333333)))
+                }
+                .buttonStyle(BareButtonStyle())
+                .accessibilityLabel(isLocked ? "Unlock, back to auto" : "Lock at the current value")
+            }
 
             Button { camera.step(param, -1) } label: {
                 Image(systemName: "chevron.left").font(.system(size: 13, weight: .light))

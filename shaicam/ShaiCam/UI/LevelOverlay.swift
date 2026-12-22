@@ -93,7 +93,8 @@ final class LevelMotion: ObservableObject {
 /// that moves away from it and turns green within 1° of level. Roll low in the frame, pitch at the right edge,
 /// both true to the real horizon however the phone is held.
 struct LevelOverlay: View {
-    @StateObject private var motion = LevelMotion()
+    /// Shared with the focus square and the viewfinder drags (CameraView), which turn with the phone too.
+    @ObservedObject var motion: LevelMotion
 
     var body: some View {
         GeometryReader { geo in
@@ -114,8 +115,6 @@ struct LevelOverlay: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .animation(.easeInOut(duration: 0.25), value: motion.turn)
         }
-        .onAppear { motion.start() }
-        .onDisappear { motion.stop() }
         .accessibilityElement()
         .accessibilityLabel(String(format: "Level: tilt %.0f°, pitch %.0f°", motion.roll, motion.pitch))
     }
