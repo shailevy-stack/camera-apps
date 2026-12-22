@@ -1029,9 +1029,15 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - Preview match
 
+    /// Back camera: one viewfinder match for both RAW formats (Shai, 2026-12-22) — since develop 2 they
+    /// develop alike, and switching formats changed the preview. It learns from sensor RAW shots only
+    /// (`learnsMatch`); ProRAW's own match (v16) is no longer used. The selfie camera keeps one per format.
     private func matchKey(look: BaseLook, mode: RawMode, front: Bool) -> String {
-        "\(look.rawValue)-\(mode == .proRAW ? "proraw" : "raw")-\(front ? "front" : "back")"
+        let format = front && mode == .proRAW ? "proraw" : "raw"
+        return "\(look.rawValue)-\(format)-\(front ? "front" : "back")"
     }
+    /// Whether a shot in this format feeds the viewfinder match (ProRAW on the back camera: logged only).
+    private func learnsMatch(mode: RawMode, front: Bool) -> Bool { front || mode != .proRAW }
 
     /// Load the match for the current base / RAW format / camera and put it on the live view.
     private func refreshMatch() {
@@ -1164,8 +1170,11 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     /// matchQueue
-    private func learn(key: String, preview: [Float], developed: CIImage) {
+    private func learn(key: String, preview: [Float], developed: CIImage, learns: Bool = true, format: String = "") {
         guard let target = MatchSampler.sample(developed), target.count == preview.count else { return }
+        MatchDebug.log("shape " + format + (learns ? "" : " (not learned)") + ": "
+                       + PreviewMatcher.shapeLine(preview: preview, target: target))
+        guard learns else { return }
         let m = matcher(for: key)
         m.add(preview: preview, target: target)
         let current = matchKey(look: baseLookSnapshot, mode: rawModeSnapshot, front: isFrontSnapshot)
@@ -1493,7 +1502,11 @@ final class CameraController: NSObject, ObservableObject {
                     guard let self, let previewSample else { return }
                     let basePortrait = base.extent.height >= base.extent.width
                     guard basePortrait == previewPortrait else { return }   // held sideways: skip
-                    self.matchQueue.async { self.learn(key: key, preview: previewSample, developed: base) }
+                    let learns = self.learnsMatch(mode: mode, front: key.hasSuffix("-front"))
+                    let format = mode == .proRAW ? "ProRAW" : "sensor RAW"
+                    self.matchQueue.async {
+                        self.learn(key: key, preview: previewSample, developed: base, learns: learns, format: format)
+                    }
                 },
                 rawSaved: { [weak self] assetID, out in
                     // The DNG keeps the whole sensor; the 48 / 200 mm framing travels with it as a crop,

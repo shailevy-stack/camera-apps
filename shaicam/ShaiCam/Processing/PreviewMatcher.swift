@@ -70,6 +70,27 @@ final class PreviewMatcher {
         save()
     }
 
+    /// Debug: live view vs developed photo at five tone levels (luma quantiles, sRGB-encoded), the photo
+    /// first matched to the live view's midtone as in `add`; the difference in stops per level.
+    static func shapeLine(preview: [Float], target raw: [Float]) -> String {
+        let pMid = MatchSampler.midtone(preview) ?? 0, tMid = MatchSampler.midtone(raw) ?? 0
+        let target = matchingBrightness(raw, from: tMid, to: pMid)
+        func lumas(_ px: [Float]) -> [Float] {
+            var l: [Float] = []
+            var i = 0
+            while i + 2 < px.count { l.append(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]); i += 4 }
+            return l.sorted()
+        }
+        let lp = lumas(preview), lt = lumas(target)
+        guard !lp.isEmpty, lp.count == lt.count else { return "no sample" }
+        return [0.05, 0.25, 0.5, 0.75, 0.95].map { q -> String in
+            let k = min(lp.count - 1, Int(q * Double(lp.count - 1)))
+            let a = lp[k], b = lt[k]
+            let st = log2(max(lin(b), 1e-4) / max(lin(a), 1e-4))
+            return String(format: "%02d%% live %.3f photo %.3f (%+.2f st)", Int(q * 100), a, b, st)
+        }.joined(separator: " · ")
+    }
+
     func reset() {
         for i in 0..<preview.count { preview[i] = 0; target[i] = 0 }
         saturation = 1
