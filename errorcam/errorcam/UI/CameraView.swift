@@ -412,7 +412,8 @@ private struct ControlCells: View {
                         } else {
                             Text(camera.valueText(c))
                                 .font(Mono.font(19, bold: true))
-                                .foregroundStyle(camera.isDefault(c) && c != .depth ? Theme.muted : Theme.text)
+                                // Orange while set by hand, until it's back on its default (Shai, 2026-12-24).
+                                .foregroundStyle(camera.isDefault(c) ? (c == .depth ? Theme.text : Theme.muted) : Theme.accent)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
                         }
@@ -450,12 +451,12 @@ private struct ControlCells: View {
         return HStack(alignment: .firstTextBaseline, spacing: 0) {
             Text(shutter)
                 .font(Mono.font(19, bold: true))
-                .foregroundStyle(auto ? Theme.muted : Theme.text)
+                .foregroundStyle(auto ? Theme.muted : Theme.accent)
             if let iso {
                 Text(" · ").font(Mono.font(13)).foregroundStyle(Theme.secondary)
                 Text(iso)
                     .font(Mono.font(19, bold: true))
-                    .foregroundStyle(auto ? Theme.muted : Theme.text)
+                    .foregroundStyle(auto ? Theme.muted : Theme.accent)
             }
         }
         .lineLimit(1)
