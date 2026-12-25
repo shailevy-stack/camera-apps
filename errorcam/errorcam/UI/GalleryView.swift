@@ -29,6 +29,10 @@ struct GalleryView: View {
     @State private var shareAsk: [PHAsset] = []
     @State private var askingShare = false
     @State private var showTrash = false
+    /// RAW offload (Shai, 2026-12-25): the sheet, then the folder picker.
+    @State private var offloadAsk: [PHAsset]?
+    @State private var offloadKeepCopy = true
+    @State private var pickingFolder = false
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -137,6 +141,21 @@ struct GalleryView: View {
         .sheet(isPresented: $showTrash) {
             RecentlyDeletedView(trash: gallery.trash).environmentObject(gallery)
         }
+        .sheet(isPresented: Binding(get: { offloadAsk != nil && !pickingFolder },
+                                    set: { if !$0 && !pickingFolder { offloadAsk = nil } })) {
+            if let assets = offloadAsk {
+                OffloadSheet(withRaw: assets.filter { gallery.hasRaw($0) }.count,
+                             withoutRaw: assets.filter { !gallery.hasRaw($0) }.count,
+                             keepCopy: $offloadKeepCopy,
+                             go: { pickingFolder = true }, cancel: { offloadAsk = nil })
+                    .presentationDetents([.medium])
+            }
+        }
+        .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+            let assets = offloadAsk ?? []
+            offloadAsk = nil
+            if case .success(let folder) = result { runOffload(assets, to: folder) }
+        }
         .confirmationDialog("SHARE AS", isPresented: $askingShare, titleVisibility: .visible) {
             Button("JPG") { prepareShare(shareAsk, raw: false) }
             Button("RAW (DNG)") { prepareShare(shareAsk, raw: true) }
@@ -212,6 +231,10 @@ struct GalleryView: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
             } else {
                 barButton("SHARE", enabled: !selected.isEmpty) { shareSelected() }
+                barButton("OFFLOAD", enabled: selectedAssets.contains { gallery.hasRaw($0) }) {
+                    offloadKeepCopy = true
+                    offloadAsk = selectedAssets
+                }
                 barButton("COPY EDIT", enabled: selected.count == 1) { copyEdit() }
                 barButton("PASTE EDIT", enabled: !selected.isEmpty && clipboard.recipe != nil) { pasteEdit() }
                 barButton("DELETE", enabled: !selected.isEmpty, color: Theme.accent) { deleteSelected() }
@@ -291,6 +314,45 @@ struct GalleryView: View {
                 endSelecting()
             }
         })
+    }
+
+    /// RAW offload: DNGs (and edits) to the folder, JPG copies if asked, then the originals deleted.
+    private func runOffload(_ assets: [PHAsset], to folder: URL) {
+        let raws = assets.filter { gallery.hasRaw($0) }
+        let keepCopy = offloadKeepCopy
+        let items = raws.map { a -> Offload.Item in
+            let r = MasterStore.recipe(for: a.localIdentifier)
+            return Offload.Item(asset: a, picture: {
+                GalleryModel.currentJPG(a).map { ($0, "jpg") }
+            }, sidecar: {
+                guard let r, r != EditRecipe() else { return nil }
+                var side: [String: Any] = ["app": "KORN", "version": 1]
+                if let d = a.creationDate { side["captured"] = ISO8601DateFormatter().string(from: d) }
+                if let j = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(r)) { side["edit"] = j }
+                return try? JSONSerialization.data(withJSONObject: side, options: [.prettyPrinted, .sortedKeys])
+            })
+        }
+        let skipped = assets.count - raws.count
+        busy = "OFFLOADING 0/\(raws.count)"
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task {                                      // Offload.run itself runs off the main thread
+            let album = try? await PhotoSaver.findOrCreateAlbum()
+            var out = await Offload.run(items, to: folder, keepCopy: keepCopy, appName: "KORN", album: album) { i, n in
+                Task { @MainActor in busy = "OFFLOADING \(i)/\(n)" }
+            }
+            out.summary.noRaw += skipped
+            let result = out
+            UIApplication.shared.isIdleTimerDisabled = false
+            busy = nil
+            guard !result.originals.isEmpty else {
+                message = (result.summary.firstError.map { "ERR offload: " + $0 } ?? result.summary.text).uppercased()
+                return
+            }
+            gallery.delete(result.originals, keepCopies: false) { ok in
+                message = (result.summary.text + (ok ? "" : " · originals kept in the library")).uppercased()
+                endSelecting()
+            }
+        }
     }
 
     private func deleteSelected() {
@@ -830,5 +892,42 @@ struct RecentlyDeletedView: View {
                 ? (done == 1 ? "RESTORED" : String(format: "RESTORED %d", done))
                 : "ERR could not restore"
         }
+    }
+}
+
+/// RAW offload options (Shai, 2026-12-25). KORN's copy is always its JPG.
+private struct OffloadSheet: View {
+    let withRaw: Int
+    let withoutRaw: Int
+    @Binding var keepCopy: Bool
+    let go: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("OFFLOAD RAW").font(Mono.font(18, bold: true)).foregroundStyle(Theme.text)
+            Text("\(withRaw) WITH RAW" + (withoutRaw > 0 ? " · \(withoutRaw) WITHOUT RAW STAY AS THEY ARE" : ""))
+                .font(Mono.font(12)).foregroundStyle(Theme.muted)
+            Button { keepCopy.toggle() } label: {
+                Text((keepCopy ? "[X]" : "[ ]") + " LEAVE A JPG COPY IN THE LIBRARY")
+                    .font(Mono.font(13, bold: true)).foregroundStyle(keepCopy ? Theme.accent : Theme.text)
+            }
+            .buttonStyle(.plain)
+            Text((keepCopy ? "THE JPG HAS YOUR EDIT. " : "")
+                 + "EACH DNG GOES TO THE FOLDER YOU CHOOSE, IN A FOLDER PER CAPTURE DAY, WITH ITS EDIT NEXT TO IT; DNGS ALREADY THERE ARE SKIPPED. THEN THE ORIGINALS ARE DELETED FROM THE LIBRARY (THEY STAY IN PHOTOS' RECENTLY DELETED FOR 30 DAYS).")
+                .font(Mono.font(11)).foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            HStack {
+                Button { cancel() } label: { Text("[CANCEL]").font(Mono.font(13, bold: true)).foregroundStyle(Theme.muted) }
+                    .buttonStyle(.plain)
+                Spacer()
+                Button { go() } label: { Text("[SAVE DNGS TO…]").font(Mono.font(13, bold: true)).foregroundStyle(Theme.accent) }
+                    .buttonStyle(.plain)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.bg)
     }
 }

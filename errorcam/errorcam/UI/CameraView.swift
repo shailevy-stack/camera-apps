@@ -142,9 +142,15 @@ struct CameraView: View {
                 // Also kept on disk: if iOS closes the app meanwhile, the next launch still knows.
                 UserDefaults.standard.set(leftAt, forKey: "leftAt")
             case .active:
-                if let t = leftAt, Date().timeIntervalSince(t) >= 180 {
+                // Away 1 minute or more: back on the viewfinder; 3 minutes or more: MULTI and flash off
+                // too (Shai, 2026-12-25; was 3 minutes for everything).
+                if let t = leftAt, Date().timeIntervalSince(t) >= 60 {
                     showLatest = false; showGallery = false
-                    camera.flashOn = false          // back after 3+ minutes: flash off too
+                }
+                if let t = leftAt, Date().timeIntervalSince(t) >= 180 {
+                    camera.flashOn = false
+                    camera.multiCount = 1
+                    showMulti = false
                 }
                 leftAt = nil
                 UserDefaults.standard.removeObject(forKey: "leftAt")

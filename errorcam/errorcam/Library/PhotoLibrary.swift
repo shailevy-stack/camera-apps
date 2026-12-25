@@ -139,11 +139,12 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     func delete(_ asset: PHAsset) { delete([asset]) }
 
     /// Photos shows its own confirmation dialog. What errorcam kept for those photos goes too.
-    func delete(_ assets: [PHAsset], done: ((Bool) -> Void)? = nil) {
+    /// `keepCopies` false (RAW offload): not kept in KORN's Recently Deleted — the DNGs are on the drive.
+    func delete(_ assets: [PHAsset], keepCopies: Bool = true, done: ((Bool) -> Void)? = nil) {
         let ids = assets.map { $0.localIdentifier }
         // A copy goes to KORN's Recently Deleted first (Shai, 2026-12-16); a cancelled delete drops it again.
         Task { @MainActor in
-            let kept = await trash.keep(assets, extras: { _ in [:] })
+            let kept = keepCopies ? await trash.keep(assets, extras: { _ in [:] }) : []
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.deleteAssets(assets as NSArray)
             }, completionHandler: { ok, _ in
@@ -262,6 +263,22 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
             let found = urls.value
             done(found.keys.sorted().compactMap { found[$0] })
         }
+    }
+
+    /// The photo as it looks now (its edit included), as a JPG — the RAW offload's library copy.
+    /// Call off the main thread.
+    nonisolated static func currentJPG(_ asset: PHAsset) -> Data? {
+        let o = PHImageRequestOptions()
+        o.isNetworkAccessAllowed = true
+        o.version = .current
+        o.deliveryMode = .highQualityFormat
+        o.isSynchronous = true
+        var out: Data?
+        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: o) { data, uti, _, _ in
+            guard let data else { return }
+            out = (uti.flatMap { UTType($0) }?.conforms(to: .jpeg) == true) ? data : Self.jpeg(from: data)
+        }
+        return out
     }
 
     /// The photo's DNG, if it has one.
