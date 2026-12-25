@@ -64,31 +64,10 @@ enum BatchEdits {
                     used.insert(name)
 
                     var file: (data: Data, ext: String)?
-                    let edited = job.recipe.map { !$0.isNeutral } ?? false
                     if case .raw = format, let dng = Self.rawData(job.asset) {
                         file = (dng, "dng")
-                    } else if edited, let r = job.recipe, let src = Self.sourceData(job.asset),
-                              let data = EditPipeline.export(source: src.data, isRaw: src.isRaw, recipe: r,
-                                                             grade: job.grade, format: picture) {
+                    } else if let data = Self.pictureData(job, format: picture) {
                         file = (data, ext)
-                    } else if let cur = Self.currentData(job.asset) {
-                        let isRaw = cur.uti.flatMap { UTType($0) }.map { $0.conforms(to: .rawImage) } ?? false
-                        if isRaw {
-                            // RAW only: develop it as PROCESS shows it — with the photo's as-shot exposure
-                            // and framing (2026-12-20: a blank recipe left ProRAW at −1.5 EV 0.7 stops dark).
-                            var asShot = job.recipe?.asShotOnly ?? EditRecipe()
-                            asShot.crop = job.recipe?.crop
-                            asShot.cropAspect = job.recipe?.cropAspect
-                            if let data = EditPipeline.export(source: cur.data, isRaw: true, recipe: asShot,
-                                                              grade: nil, format: picture) {
-                                file = (data, ext)
-                            }
-                        } else if let uti = cur.uti, let t = UTType(uti),
-                                  t.conforms(to: picture == .heic ? .heic : .jpeg) {
-                            file = (cur.data, ext)
-                        } else if let data = Self.reencoded(cur.data, as: picture) {
-                            file = (data, ext)
-                        }
                     }
                     guard let file else { return }
                     let url = dir.appendingPathComponent(name).appendingPathExtension(file.ext)
@@ -98,6 +77,30 @@ enum BatchEdits {
             let result = urls
             DispatchQueue.main.async { done(result) }
         }
+    }
+
+    /// The photo as a picture, as Export makes it: an edited photo rendered from its RAW (or photo) with its
+    /// edit; an unedited RAW-only shot developed as PROCESS shows it; an unedited photo with its captured
+    /// HEIC/JPEG, that picture (re-encoded only if the format differs). Call off the main thread.
+    static func pictureData(_ job: Job, format picture: EditPipeline.Format) -> Data? {
+        let edited = job.recipe.map { !$0.isNeutral } ?? false
+        if edited, let r = job.recipe, let src = Self.sourceData(job.asset) {
+            return EditPipeline.export(source: src.data, isRaw: src.isRaw, recipe: r, grade: job.grade, format: picture)
+        }
+        guard let cur = Self.currentData(job.asset) else { return nil }
+        let isRaw = cur.uti.flatMap { UTType($0) }.map { $0.conforms(to: .rawImage) } ?? false
+        if isRaw {
+            // RAW only: develop it as PROCESS shows it — with the photo's as-shot exposure
+            // and framing (2026-12-20: a blank recipe left ProRAW at −1.5 EV 0.7 stops dark).
+            var asShot = job.recipe?.asShotOnly ?? EditRecipe()
+            asShot.crop = job.recipe?.crop
+            asShot.cropAspect = job.recipe?.cropAspect
+            return EditPipeline.export(source: cur.data, isRaw: true, recipe: asShot, grade: nil, format: picture)
+        }
+        if let uti = cur.uti, let t = UTType(uti), t.conforms(to: picture == .heic ? .heic : .jpeg) {
+            return cur.data
+        }
+        return Self.reencoded(cur.data, as: picture)
     }
 
     /// The photo's DNG as shot, if it has one.

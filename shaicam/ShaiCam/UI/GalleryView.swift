@@ -30,6 +30,11 @@ struct GalleryView: View {
     @State private var shareAsk: [PHAsset] = []
     @State private var askingShare = false
     @State private var showTrash = false
+    /// RAW offload (Shai, 2026-12-25): the sheet, then the folder picker.
+    @State private var offloadAsk: [PHAsset]?
+    @State private var offloadKeepCopy = true
+    @State private var offloadFormat = BatchEdits.pictureFormat
+    @State private var pickingFolder = false
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -121,6 +126,21 @@ struct GalleryView: View {
         .sheet(isPresented: $showTrash) {
             RecentlyDeletedView(trash: gallery.trash).environmentObject(gallery)
         }
+        .sheet(isPresented: Binding(get: { offloadAsk != nil && !pickingFolder },
+                                    set: { if !$0 && !pickingFolder { offloadAsk = nil } })) {
+            if let assets = offloadAsk {
+                OffloadSheet(withRaw: assets.filter { gallery.hasRaw($0) }.count,
+                             withoutRaw: assets.filter { !gallery.hasRaw($0) }.count,
+                             keepCopy: $offloadKeepCopy, format: $offloadFormat,
+                             go: { pickingFolder = true }, cancel: { offloadAsk = nil })
+                    .presentationDetents([.medium])
+            }
+        }
+        .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+            let assets = offloadAsk ?? []
+            offloadAsk = nil
+            if case .success(let folder) = result { runOffload(assets, to: folder) }
+        }
         .confirmationDialog("Share as", isPresented: $askingShare, titleVisibility: .visible) {
             Button("Picture (\(BatchEdits.pictureFormat.rawValue))") { prepareShare(shareAsk, as: .picture(BatchEdits.pictureFormat)) }
             Button("RAW (DNG)") { prepareShare(shareAsk, as: .raw) }
@@ -194,6 +214,11 @@ struct GalleryView: View {
                 .frame(maxWidth: .infinity, minHeight: 52)
             } else {
                 barButton("SHARE", "square.and.arrow.up", enabled: !selected.isEmpty) { shareSelected() }
+                barButton("OFFLOAD", "externaldrive", enabled: selectedAssets.contains { gallery.hasRaw($0) }) {
+                    offloadKeepCopy = true
+                    offloadFormat = BatchEdits.pictureFormat
+                    offloadAsk = selectedAssets
+                }
                 barButton("COPY EDIT", "doc.on.doc", enabled: selected.count == 1) { copyEdit() }
                 barButton("PASTE EDIT", "doc.on.clipboard",
                           enabled: !selected.isEmpty && clipboard.recipe != nil) { pasteEdit() }
@@ -292,6 +317,56 @@ struct GalleryView: View {
             toast = "Pasted on \(n)"
             endSelecting()
         })
+    }
+
+    /// RAW offload: DNGs (and edits) to the folder, library copies if asked, then the originals deleted.
+    private func runOffload(_ assets: [PHAsset], to folder: URL) {
+        let raws = assets.filter { gallery.hasRaw($0) }
+        let keepCopy = offloadKeepCopy, format = offloadFormat
+        let store = edits
+        let items = raws.map { a -> Offload.Item in
+            let r = edits.recipe(for: a.localIdentifier)
+            let job = BatchEdits.Job(asset: a, recipe: r, grade: grade(r))
+            let shot = edits.shotInfo(for: a.localIdentifier)
+            return Offload.Item(asset: a, picture: {
+                BatchEdits.pictureData(job, format: format).map { ($0, format == .heic ? "heic" : "jpg") }
+            }, sidecar: {
+                guard r != nil || shot != nil else { return nil }
+                var side: [String: Any] = ["app": "Apparat", "version": 1]
+                if let d = a.creationDate { side["captured"] = ISO8601DateFormatter().string(from: d) }
+                if let r, let j = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(r)) { side["edit"] = j }
+                if let shot, let j = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(shot)) { side["shot"] = j }
+                return try? JSONSerialization.data(withJSONObject: side, options: [.prettyPrinted, .sortedKeys])
+            })
+        }
+        let skipped = assets.count - raws.count
+        busy = "OFFLOADING 0/\(raws.count)"
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task {                                      // Offload.run itself runs off the main thread
+            let album = try? await PhotoSaver.findOrCreateAlbum()
+            var out = await Offload.run(items, to: folder, keepCopy: keepCopy, appName: "Apparat", album: album) { i, n in
+                Task { @MainActor in busy = "OFFLOADING \(i)/\(n)" }
+            }
+            out.summary.noRaw += skipped
+            let result = out
+            do {
+                UIApplication.shared.isIdleTimerDisabled = false
+                busy = nil
+                for (old, new) in result.copies {
+                    if let info = store.shotInfo(for: old) { store.saveShotInfo(info, for: new) }
+                }
+                guard !result.originals.isEmpty else {
+                    toast = result.summary.firstError.map { "Offload failed: " + $0 } ?? result.summary.text
+                    return
+                }
+                let ids = result.originals.map(\.localIdentifier)
+                gallery.delete(result.originals, keepCopies: false) { ok in
+                    if ok { ids.forEach { store.remove($0) } }
+                    toast = result.summary.text + (ok ? "" : " · originals kept in the library")
+                    endSelecting()
+                }
+            }
+        }
     }
 
     private func deleteSelected() {
@@ -904,5 +979,52 @@ struct RecentlyDeletedView: View {
                 ? (done == 1 ? "Restored" : String(format: "Restored %d", done))
                 : "Couldn't restore"
         }
+    }
+}
+
+/// RAW offload options (Shai, 2026-12-25).
+private struct OffloadSheet: View {
+    let withRaw: Int
+    let withoutRaw: Int
+    @Binding var keepCopy: Bool
+    @Binding var format: EditPipeline.Format
+    let go: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Offload RAW").font(.system(size: 22, weight: .light)).foregroundStyle(Theme.text)
+            Text((withRaw == 1 ? "1 photo with RAW" : "\(withRaw) photos with RAW")
+                 + (withoutRaw > 0 ? " · \(withoutRaw) without RAW stay as they are" : ""))
+                .font(.system(size: 14)).foregroundStyle(Theme.secondary)
+            Toggle(isOn: $keepCopy) {
+                Text("Leave a copy in the library").font(.system(size: 16)).foregroundStyle(Theme.text)
+            }
+            .tint(Theme.accent)
+            if keepCopy {
+                Picker("Copy as", selection: $format) {
+                    Text("JPEG").tag(EditPipeline.Format.jpeg)
+                    Text("HEIC").tag(EditPipeline.Format.heic)
+                }
+                .pickerStyle(.segmented)
+            }
+            Text((keepCopy ? "The copy has your edit. " : "")
+                 + "Each DNG goes to the folder you choose, in a folder per capture day, with its edit next to it; DNGs already there are skipped. Then the originals are deleted from the library (they stay in Photos' Recently Deleted for 30 days).")
+                .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            HStack {
+                Button("Cancel", action: cancel).foregroundStyle(Theme.secondary)
+                Spacer()
+                Button(action: go) {
+                    Text("Save DNGs to…").font(.system(size: 16, weight: .medium))
+                        .padding(.horizontal, 18).padding(.vertical, 10)
+                        .background(Theme.accent, in: Capsule()).foregroundStyle(Theme.bg)
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.bg)
     }
 }

@@ -163,9 +163,10 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
 
     /// Photos shows its own confirmation dialog (once for all of them). `done` runs on the main thread.
     /// A copy goes to the app's Recently Deleted first; a cancelled delete drops it again.
-    func delete(_ assets: [PHAsset], done: ((Bool) -> Void)? = nil) {
+    /// `keepCopies` false (RAW offload): not kept in the app's Recently Deleted — the DNGs are on the drive.
+    func delete(_ assets: [PHAsset], keepCopies: Bool = true, done: ((Bool) -> Void)? = nil) {
         Task { @MainActor in
-            let kept = await trash.keep(assets, extras: trashExtras)
+            let kept = keepCopies ? await trash.keep(assets, extras: trashExtras) : []
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.deleteAssets(assets as NSArray)
             }, completionHandler: { ok, _ in
